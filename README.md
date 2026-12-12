@@ -4,7 +4,7 @@
 
 `logsentinel` analiza logs de OpenSSH (`auth.log`) y de Apache/Nginx (`access.log`), detecta ataques mediante **análisis de comportamiento** (ventanas temporales por IP) y **firmas**, asocia cada alerta a una técnica de **MITRE ATT&CK** y prioriza las IPs por riesgo. Es el tipo de triaje que hace un analista de SOC, automatizado.
 
-![Python](https://img.shields.io/badge/python-3.11%2B-blue) ![Dependencias](https://img.shields.io/badge/dependencias-0-brightgreen) ![Licencia](https://img.shields.io/badge/licencia-MIT-lightgrey)
+[![CI](https://github.com/adriangc0/logsentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/adriangc0/logsentinel/actions/workflows/ci.yml) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) ![Dependencias](https://img.shields.io/badge/dependencias-0-brightgreen) ![Licencia](https://img.shields.io/badge/licencia-MIT-lightgrey)
 
 ---
 
