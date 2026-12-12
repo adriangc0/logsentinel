@@ -1,0 +1,37 @@
+# Configuración de ejemplo para logsentinel
+#   logsentinel analyze access.log auth.log -c examples/logsentinel.toml
+# Los parámetros de la línea de comandos tienen prioridad sobre este fichero.
+
+[thresholds]
+window_minutes = 5          # ventana deslizante para los detectores de comportamiento
+brute_force = 10            # fallos SSH por IP dentro de la ventana
+spray_users = 5             # usuarios distintos probados por una IP dentro de la ventana
+success_after_failures = 5  # fallos previos para considerar un login como "compromiso"
+not_found = 30              # respuestas 404 por IP dentro de la ventana
+flood = 300                 # peticiones por IP en un minuto
+max_evidence = 5            # líneas de log guardadas como evidencia por alerta
+
+[allowlist]
+# IPs o redes que nunca generan alertas: monitorización, VPN corporativa, escáneres propios...
+networks = [
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "198.51.100.10",        # bastión de despliegue
+]
+
+# Firmas propias: se aplican a la URL (decodificada) y al User-Agent de cada petición web.
+# technique acepta un ID conocido (p. ej. "T1190") o una tabla con id, name y tactic.
+
+[[signature]]
+id = "web-wp-login"
+title = "Fuerza bruta contra wp-login.php"
+severity = "medium"
+technique = "T1110.001"
+pattern = '/wp-login\.php|/xmlrpc\.php'
+
+[[signature]]
+id = "web-ssrf-metadata"
+title = "SSRF hacia el servicio de metadatos cloud"
+severity = "critical"
+technique = { id = "T1552.005", name = "Unsecured Credentials: Cloud Instance Metadata API", tactic = "Credential Access" }
+pattern = '169\.254\.169\.254|metadata\.google\.internal'

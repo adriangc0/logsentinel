@@ -6,14 +6,29 @@ Exit codes: 0 = sin alertas, 1 = alertas por encima de --fail-on, 2 = error.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import sys
 from datetime import timedelta
 from pathlib import Path
 
-from . import __version__
+from . import __version__, blocklist
+from .config import ConfigError, load_config
 from .detectors import SEVERITY_RANK, Config, run_all
 from .parsers import read_log
 from .report import render_html, render_json, render_text
+
+
+def _add_detection_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument("-c", "--config", type=Path, help="fichero TOML con umbrales, allowlist y firmas propias")
+    p.add_argument("--allow", action="append", default=[], metavar="IP/CIDR",
+                   help="IP o red que nunca genera alertas (repetible)")
+    p.add_argument("--year", type=int, help="año de los logs syslog sin año (por defecto, el actual)")
+    g = p.add_argument_group("umbrales de detección (sobrescriben el fichero de configuración)")
+    g.add_argument("--window", type=int, metavar="MIN", help="ventana de tiempo en minutos (5)")
+    g.add_argument("--brute-force", type=int, metavar="N", help="fallos SSH por ventana (10)")
+    g.add_argument("--spray-users", type=int, metavar="N", help="usuarios distintos por ventana (5)")
+    g.add_argument("--not-found", type=int, metavar="N", help="respuestas 404 por ventana (30)")
+    g.add_argument("--flood", type=int, metavar="N", help="peticiones por minuto (300)")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -28,20 +43,50 @@ def _build_parser() -> argparse.ArgumentParser:
     a.add_argument("logs", nargs="+", type=Path, help="ficheros de log (admite .gz)")
     a.add_argument("-f", "--format", choices=["text", "json", "html"], default="text")
     a.add_argument("-o", "--output", type=Path, help="guardar el informe en un fichero")
-    a.add_argument("--year", type=int, help="año de los logs syslog sin año (por defecto, el actual)")
     a.add_argument("--fail-on", choices=list(SEVERITY_RANK), default="low",
                    help="severidad mínima que provoca código de salida 1 (útil en CI/cron)")
-    g = a.add_argument_group("umbrales de detección")
-    g.add_argument("--window", type=int, default=5, metavar="MIN", help="ventana de tiempo en minutos (5)")
-    g.add_argument("--brute-force", type=int, default=10, metavar="N", help="fallos SSH por ventana (10)")
-    g.add_argument("--spray-users", type=int, default=5, metavar="N", help="usuarios distintos por ventana (5)")
-    g.add_argument("--not-found", type=int, default=30, metavar="N", help="respuestas 404 por ventana (30)")
-    g.add_argument("--flood", type=int, default=300, metavar="N", help="peticiones por minuto (300)")
+    a.add_argument("--blocklist", choices=blocklist.FORMATS, metavar="FORMATO",
+                   help=f"generar reglas de bloqueo: {', '.join(blocklist.FORMATS)}")
+    a.add_argument("--blocklist-output", type=Path, help="fichero para la blocklist (por defecto, stdout)")
+    a.add_argument("--min-risk", type=int, default=40, help="riesgo mínimo (0-100) para bloquear una IP (40)")
+    _add_detection_options(a)
+
+    w = sub.add_parser("watch", help="monitorizar logs en tiempo real (como tail -f)")
+    w.add_argument("logs", nargs="+", type=Path)
+    w.add_argument("--interval", type=float, default=2.0, help="segundos entre lecturas (2)")
+    w.add_argument("--from-start", action="store_true", help="procesar también el contenido existente")
+    w.add_argument("--retention", type=int, default=60, metavar="MIN",
+                   help="minutos de eventos que se mantienen en memoria (60)")
+    _add_detection_options(w)
 
     d = sub.add_parser("demo", help="generar logs de ejemplo con ataques simulados")
     d.add_argument("outdir", type=Path, nargs="?", default=Path("sample_logs"))
     d.add_argument("--seed", type=int, default=42)
     return p
+
+
+def build_config(args: argparse.Namespace) -> Config:
+    cfg = load_config(args.config) if args.config else Config()
+    overrides = {
+        "brute_force_threshold": args.brute_force,
+        "spraying_users_threshold": args.spray_users,
+        "not_found_threshold": args.not_found,
+        "flood_threshold": args.flood,
+    }
+    changes = {k: v for k, v in overrides.items() if v is not None}
+    if args.window is not None:
+        changes["window"] = timedelta(minutes=args.window)
+    if args.allow:
+        changes["allowlist"] = cfg.allowlist + args.allow
+    return dataclasses.replace(cfg, **changes) if changes else cfg
+
+
+def _check_files(paths: list[Path]) -> bool:
+    for path in paths:
+        if not path.is_file():
+            print(f"error: no existe {path}", file=sys.stderr)
+            return False
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -56,22 +101,29 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Generado {path}")
         return 0
 
+    try:
+        cfg = build_config(args)
+    except (ConfigError, ValueError, OSError) as exc:
+        print(f"error de configuración: {exc}", file=sys.stderr)
+        return 2
+    if not _check_files(args.logs):
+        return 2
+
+    if args.command == "watch":
+        from .watch import format_alert_line, watch
+        print(f"Monitorizando {', '.join(map(str, args.logs))} (Ctrl+C para salir)...", file=sys.stderr)
+        try:
+            watch(args.logs, cfg, lambda a: print(format_alert_line(a), flush=True),
+                  interval=args.interval, from_start=args.from_start, year=args.year)
+        except KeyboardInterrupt:
+            print("\nDetenido.", file=sys.stderr)
+        return 0
+
     events = []
     for path in args.logs:
-        if not path.is_file():
-            print(f"error: no existe {path}", file=sys.stderr)
-            return 2
         events.extend(read_log(path, args.year))
     if not events:
         print("aviso: no se ha reconocido ninguna línea (¿formato no soportado?)", file=sys.stderr)
-
-    cfg = Config(
-        window=timedelta(minutes=args.window),
-        brute_force_threshold=args.brute_force,
-        spraying_users_threshold=args.spray_users,
-        not_found_threshold=args.not_found,
-        flood_threshold=args.flood,
-    )
     alerts = run_all(events, cfg)
 
     if args.format == "json":
@@ -86,6 +138,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Informe guardado en {args.output} ({len(alerts)} alertas)", file=sys.stderr)
     else:
         sys.stdout.write(output)
+
+    if args.blocklist:
+        rules = blocklist.render(alerts, args.blocklist, args.min_risk)
+        if args.blocklist_output:
+            args.blocklist_output.write_text(rules, encoding="utf-8")
+            print(f"Blocklist guardada en {args.blocklist_output}", file=sys.stderr)
+        else:
+            sys.stdout.write("\n" + rules)
 
     threshold = SEVERITY_RANK[args.fail_on]
     return 1 if any(SEVERITY_RANK[a.severity] >= threshold for a in alerts) else 0

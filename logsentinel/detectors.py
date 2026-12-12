@@ -7,8 +7,9 @@ requested URL. Every alert is mapped to a MITRE ATT&CK technique.
 
 from __future__ import annotations
 
+import ipaddress
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Callable, Iterable
@@ -79,6 +80,20 @@ class Config:
     not_found_threshold: int = 30          # 404s per IP within window
     flood_threshold: int = 300             # requests per IP per minute
     max_evidence: int = 5
+    allowlist: list[str] = field(default_factory=list)          # IPs / CIDRs never alerted on
+    extra_signatures: list["Signature"] = field(default_factory=list)  # from the config file
+
+    def __post_init__(self) -> None:
+        self._networks = [ipaddress.ip_network(n, strict=False) for n in self.allowlist]
+
+    def is_allowed(self, ip: str) -> bool:
+        if not self._networks:
+            return False
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        return any(addr in net for net in self._networks)
 
 
 # ------------------------------------------------------------------ helpers
@@ -142,15 +157,21 @@ def detect_ssh_password_spraying(events: list[Event], cfg: Config) -> list[Alert
     alerts = []
     groups = _group_by_ip(events, lambda e: e.source == "ssh" and e.kind in ("failed", "invalid_user"))
     for ip, evs in groups.items():
-        users: set[str] = set()
-        start = 0
+        window_users: Counter = Counter()
         best: set[str] = set()
-        for end, ev in enumerate(evs):
+        start = 0
+        for ev in evs:
+            if ev.user:
+                window_users[ev.user] += 1
             while ev.timestamp - evs[start].timestamp > cfg.window:
+                old = evs[start].user
+                if old:
+                    window_users[old] -= 1
+                    if not window_users[old]:
+                        del window_users[old]
                 start += 1
-            users = {x.user for x in evs[start:end + 1] if x.user}
-            if len(users) > len(best):
-                best = users
+            if len(window_users) > len(best):
+                best = set(window_users)
         if len(best) >= cfg.spraying_users_threshold:
             alerts.append(Alert(
                 rule="ssh-user-enumeration",
@@ -238,16 +259,17 @@ SCANNER_USER_AGENTS = re.compile(
 
 def detect_web_signatures(events: list[Event], cfg: Config) -> list[Alert]:
     """One alert per (IP, signature); a 2xx response raises the severity."""
+    signatures = WEB_SIGNATURES + list(cfg.extra_signatures)
     hits: dict[tuple[str, str], list[Event]] = defaultdict(list)
     for ev in events:
         if ev.source != "web":
             continue
         target = ev.decoded_path + " " + (ev.user_agent or "")
-        for sig in WEB_SIGNATURES:
+        for sig in signatures:
             if sig.pattern.search(target):
                 hits[(ev.ip, sig.id)].append(ev)
 
-    sigs = {s.id: s for s in WEB_SIGNATURES}
+    sigs = {s.id: s for s in signatures}
     alerts = []
     for (ip, sig_id), evs in hits.items():
         sig = sigs[sig_id]
@@ -335,6 +357,7 @@ DETECTORS: list[Callable[[list[Event], Config], list[Alert]]] = [
 
 def run_all(events: list[Event], cfg: Config | None = None) -> list[Alert]:
     cfg = cfg or Config()
+    events = [e for e in events if not cfg.is_allowed(e.ip)]
     alerts = [a for detector in DETECTORS for a in detector(events, cfg)]
     alerts.sort(key=lambda a: (-SEVERITY_RANK[a.severity], a.first_seen))
     return alerts

@@ -4,7 +4,7 @@
 
 `logsentinel` analiza logs de OpenSSH (`auth.log`) y de Apache/Nginx (`access.log`), detecta ataques mediante **análisis de comportamiento** (ventanas temporales por IP) y **firmas**, asocia cada alerta a una técnica de **MITRE ATT&CK** y prioriza las IPs por riesgo. Es el tipo de triaje que hace un analista de SOC, automatizado.
 
-![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![Dependencias](https://img.shields.io/badge/dependencias-0-brightgreen) ![Licencia](https://img.shields.io/badge/licencia-MIT-lightgrey)
+![Python](https://img.shields.io/badge/python-3.11%2B-blue) ![Dependencias](https://img.shields.io/badge/dependencias-0-brightgreen) ![Licencia](https://img.shields.io/badge/licencia-MIT-lightgrey)
 
 ---
 
@@ -29,6 +29,9 @@
 - Si un ataque recibe una **respuesta 2xx, la severidad sube**: no es lo mismo un intento bloqueado que uno que pudo funcionar.
 - Las URLs se **decodifican dos veces**, así que `%252e%252e%252f` (`../` doblemente codificado) no evade la detección.
 - Admite logs rotados **`.gz`**, varios ficheros a la vez y syslog en formato clásico (`Dec 12 10:15:01`) y RFC 3339.
+- **Monitorización en tiempo real** (`watch`), que sobrevive a la rotación de logs.
+- **Respuesta**: genera reglas de bloqueo para **iptables, nftables o fail2ban** con las IPs de mayor riesgo, sin incluir nunca direcciones privadas.
+- **Configurable**: fichero TOML con umbrales, *allowlist* de IPs y redes, y **firmas propias** asociadas a técnicas ATT&CK.
 - **Cero dependencias**: solo la biblioteca estándar de Python.
 
 ## 🚀 Demo
@@ -80,6 +83,54 @@ logsentinel analyze auth.log --fail-on critical           # exit 1 solo si hay a
 
 El código de salida (`0` sin alertas, `1` con alertas) permite usarlo en un **cron** que avise por correo o en un pipeline.
 
+### Monitorización en tiempo real
+
+```bash
+logsentinel watch /var/log/auth.log /var/log/nginx/access.log
+```
+```text
+[14:21:03] CRITICAL Inyección de comandos — 203.0.113.88 (T1059) 3 petición(es) con patrones de inyección de comandos.
+[14:23:40] HIGH     Fuerza bruta SSH — 192.0.2.77 (T1110.001) 12 intentos fallidos en 5 min...
+```
+
+Cada alerta se muestra **una sola vez**, o de nuevo si su severidad sube (por ejemplo, de fuerza bruta a login correcto). Se detecta la rotación de logs (por renombrado o por `copytruncate`) y las líneas a medio escribir se esperan hasta que están completas.
+
+### Respuesta: listas de bloqueo
+
+```bash
+logsentinel analyze access.log auth.log --blocklist nftables --min-risk 50
+```
+```text
+table inet logsentinel {
+  set blocked4 { type ipv4_addr; elements = { 203.0.113.88, 203.0.113.99, 203.0.113.45 } }
+  ...
+```
+
+Formatos: `plain`, `iptables`, `nftables`, `fail2ban` y `csv`. Las reglas **se generan pero no se aplican**: una persona las revisa antes. Las IPs privadas, loopback y link-local se descartan siempre, para que una línea de log manipulada no pueda hacerte bloquear tu propia red.
+
+### Fichero de configuración
+
+```bash
+logsentinel analyze access.log -c examples/logsentinel.toml --allow 192.168.0.0/16
+```
+
+```toml
+[thresholds]
+brute_force = 10
+
+[allowlist]
+networks = ["10.0.0.0/8", "198.51.100.10"]
+
+[[signature]]
+id = "web-ssrf-metadata"
+title = "SSRF hacia el servicio de metadatos cloud"
+severity = "critical"
+technique = { id = "T1552.005", name = "Cloud Instance Metadata API", tactic = "Credential Access" }
+pattern = '169\.254\.169\.254'
+```
+
+Tienes un ejemplo completo y comentado en [`examples/logsentinel.toml`](examples/logsentinel.toml). Los parámetros de la línea de comandos tienen prioridad sobre el fichero.
+
 ## 🏗️ Arquitectura
 
 ```
@@ -87,6 +138,9 @@ logsentinel/
 ├── parsers.py    # líneas de log → Event normalizado (SSH / web), autodetección por línea
 ├── detectors.py  # detectores de comportamiento y de firmas → Alert + técnica ATT&CK
 ├── report.py     # salida en terminal, JSON y dashboard HTML (SVG inline)
+├── watch.py      # modo tiempo real: seguimiento de ficheros y deduplicación de alertas
+├── blocklist.py  # generación de reglas iptables / nftables / fail2ban
+├── config.py     # carga y validación del fichero TOML
 ├── sample.py     # generador de datasets de demo con ataques simulados
 └── cli.py        # interfaz argparse
 ```
@@ -103,6 +157,8 @@ Añadir una detección nueva consiste en escribir una función `(events, config)
 | **Una alerta por IP y regla**, con la evidencia agregada | Evita la fatiga de alertas: 220 peticiones 404 generan una sola alerta, no 220. |
 | **Correlación de fallos → éxito** | Es la señal más valiosa de SSH: un ataque que *funcionó*. |
 | **Todo el contenido del log se escapa en HTML** y el informe lleva una CSP | Los logs los controla el atacante (contienen payloads XSS por definición): un informe sin escapar sería vulnerable. Hay un test específico para esto. |
+| **Ventana deslizante con contador** para el password spraying | Calcula los usuarios distintos por ventana en O(n), en lugar de recalcular el conjunto en cada paso (O(n²)). |
+| Las blocklists **nunca incluyen IPs privadas** | Una herramienta de respuesta automática no debe convertirse en un vector de denegación de servicio contra tu propia infraestructura. |
 | Tests con **casos benignos** | Una regla SQLi ingenua marcaría `/blog/how-to-select-a-from-scratch-recipe`; hay un test que lo impide. |
 
 ## 🧪 Tests
@@ -111,15 +167,16 @@ Añadir una detección nueva consiste en escribir una función `(events, config)
 python -m unittest discover -s tests -v
 ```
 
-21 tests: parsers, cada detector, umbrales, falsos positivos, escape de HTML y un test end-to-end sobre el dataset de demo que comprueba que se detectan todos los ataques **y ningún usuario legítimo**.
+36 tests: parsers, cada detector, umbrales, falsos positivos, escape de HTML y un test end-to-end sobre el dataset de demo que comprueba que se detectan todos los ataques **y ningún usuario legítimo**.
 
 ## 🗺️ Próximos pasos
 
-- [ ] Modo `--follow` para monitorizar en tiempo real (estilo `tail -f`).
+- [x] Monitorización en tiempo real (`watch`).
+- [x] Generar reglas de bloqueo para iptables, nftables o fail2ban.
+- [x] Fichero de configuración con firmas propias.
 - [ ] Reglas en formato **Sigma**.
 - [ ] Más fuentes: Windows Event Log (4625/4624), firewalls y logs JSON.
 - [ ] Geolocalización de IPs y listas de reputación.
-- [ ] Generar reglas de bloqueo para fail2ban o iptables.
 
 ## ⚖️ Uso responsable
 
