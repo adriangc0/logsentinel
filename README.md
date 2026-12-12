@@ -1,8 +1,8 @@
 # 🛡️ logsentinel
 
-**Detección de intrusiones en logs de SSH y de servidores web, con mapeo a MITRE ATT&CK e informes HTML interactivos.**
+**Detección de intrusiones en logs de SSH, eventos de seguridad de Windows y servidores web, con mapeo a MITRE ATT&CK, informes HTML interactivos y monitorización en tiempo real.**
 
-`logsentinel` analiza logs de OpenSSH (`auth.log`) y de Apache/Nginx (`access.log`), detecta ataques mediante **análisis de comportamiento** (ventanas temporales por IP) y **firmas**, asocia cada alerta a una técnica de **MITRE ATT&CK** y prioriza las IPs por riesgo. Es el tipo de triaje que hace un analista de SOC, automatizado.
+`logsentinel` analiza logs de OpenSSH (`auth.log`), **eventos de seguridad de Windows** (4624/4625, para RDP y SMB) y logs de Apache/Nginx (`access.log`), detecta ataques mediante **análisis de comportamiento** (ventanas temporales por IP) y **firmas**, asocia cada alerta a una técnica de **MITRE ATT&CK** y prioriza las IPs por riesgo. Es el tipo de triaje que hace un analista de SOC, automatizado.
 
 [![CI](https://github.com/adriangc0/logsentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/adriangc0/logsentinel/actions/workflows/ci.yml) ![Python](https://img.shields.io/badge/python-3.11%2B-blue) ![Dependencias](https://img.shields.io/badge/dependencias-0-brightgreen) ![Licencia](https://img.shields.io/badge/licencia-MIT-lightgrey)
 
@@ -12,8 +12,8 @@
 
 | Detección | Tipo | MITRE ATT&CK | Severidad |
 |---|---|---|---|
-| **Login SSH correcto tras fuerza bruta** (posible compromiso) | Correlación | T1078 Valid Accounts | 🔴 Critical |
-| Fuerza bruta SSH | Ventana temporal | T1110.001 Password Guessing | 🟠 High |
+| **Login correcto tras fuerza bruta** (SSH o Windows: posible compromiso) | Correlación | T1078 Valid Accounts | 🔴 Critical |
+| Fuerza bruta SSH / RDP / SMB | Ventana temporal | T1110.001 Password Guessing | 🟠 High |
 | Enumeración de usuarios / password spraying | Ventana temporal | T1110.003 Password Spraying | 🟡 Medium |
 | Inyección SQL | Firma | T1190 Exploit Public-Facing App | 🟠 High → 🔴 si responde 2xx |
 | Cross-Site Scripting (XSS) | Firma | T1190 | 🟡 Medium → 🔴 si responde 2xx |
@@ -29,6 +29,7 @@
 - Si un ataque recibe una **respuesta 2xx, la severidad sube**: no es lo mismo un intento bloqueado que uno que pudo funcionar.
 - Las URLs se **decodifican dos veces**, así que `%252e%252e%252f` (`../` doblemente codificado) no evade la detección.
 - Admite logs rotados **`.gz`**, varios ficheros a la vez y syslog en formato clásico (`Dec 12 10:15:01`) y RFC 3339.
+- **Windows**: eventos 4624/4625 exportados con el script de PowerShell incluido o en formato **Winlogbeat/ECS** (Elastic). La alerta indica el tipo de acceso (RDP, SMB…).
 - **Monitorización en tiempo real** (`watch`), que sobrevive a la rotación de logs.
 - **Respuesta**: genera reglas de bloqueo para **iptables, nftables o fail2ban** con las IPs de mayor riesgo, sin incluir nunca direcciones privadas.
 - **Configurable**: fichero TOML con umbrales, *allowlist* de IPs y redes, y **firmas propias** asociadas a técnicas ATT&CK.
@@ -38,11 +39,11 @@
 
 ```bash
 python -m logsentinel demo sample_logs                 # genera 24 h de tráfico realista con ataques
-python -m logsentinel analyze sample_logs/*.log        # informe en la terminal
-python -m logsentinel analyze sample_logs/*.log -f html -o report.html   # dashboard HTML
+python -m logsentinel analyze sample_logs/*           # informe en la terminal
+python -m logsentinel analyze sample_logs/* -f html -o report.html   # dashboard HTML
 ```
 
-El generador de demo produce unos 5000 eventos de tráfico legítimo más 8 escenarios de ataque. Todas las IPs pertenecen a los rangos de documentación del **RFC 5737**, así que ninguna apunta a un host real. Resultado: **se detectan los 8 ataques y ningún usuario legítimo genera una alerta**.
+El generador de demo produce unos 5000 eventos de tráfico legítimo más 10 escenarios de ataque, dos de ellos en Windows: fuerza bruta RDP con éxito y password spraying por SMB. Todas las IPs pertenecen a los rangos de documentación del **RFC 5737**, así que ninguna apunta a un host real. Resultado: **se detectan los 10 ataques y ningún usuario legítimo genera una alerta**.
 
 <p align="center"><img src="docs/terminal.png" alt="Salida de logsentinel en la terminal" width="860"></p>
 
@@ -82,6 +83,22 @@ logsentinel analyze auth.log --fail-on critical           # exit 1 solo si hay a
 ```
 
 El código de salida (`0` sin alertas, `1` con alertas) permite usarlo en un **cron** que avise por correo o en un pipeline.
+
+### Windows (RDP, SMB)
+
+En una consola de PowerShell **como administrador**:
+
+```powershell
+.\examples\export-windows-events.ps1 -Hours 48 -Output security.jsonl
+logsentinel analyze security.jsonl
+```
+
+El script exporta solo los campos necesarios de los eventos 4624 (inicio de sesión correcto) y 4625 (fallido): fecha en UTC, usuario, IP de origen y tipo de inicio de sesión. Si ya usas **Winlogbeat** o Elastic, logsentinel lee directamente su JSON (ECS). Los inicios de sesión locales, sin IP de origen, se ignoran.
+
+```text
+ CRITICAL  Acceso Windows tras fuerza bruta (posible compromiso)  — 203.0.113.60
+  Login correcto como 'Administrador' vía RDP después de 40 fallos desde la misma IP.
+```
 
 ### Monitorización en tiempo real
 
@@ -135,7 +152,7 @@ Tienes un ejemplo completo y comentado en [`examples/logsentinel.toml`](examples
 
 ```
 logsentinel/
-├── parsers.py    # líneas de log → Event normalizado (SSH / web), autodetección por línea
+├── parsers.py    # líneas de log → Event normalizado (SSH / Windows / web), autodetección por línea
 ├── detectors.py  # detectores de comportamiento y de firmas → Alert + técnica ATT&CK
 ├── report.py     # salida en terminal, JSON y dashboard HTML (SVG inline)
 ├── watch.py      # modo tiempo real: seguimiento de ficheros y deduplicación de alertas
@@ -155,7 +172,8 @@ Añadir una detección nueva consiste en escribir una función `(events, config)
 |---|---|
 | **Ventana deslizante** (two pointers, O(n)) por IP | Detecta ráfagas reales en lugar de totales diarios: 15 fallos en 2 minutos es un ataque; 15 en un día, no. |
 | **Una alerta por IP y regla**, con la evidencia agregada | Evita la fatiga de alertas: 220 peticiones 404 generan una sola alerta, no 220. |
-| **Correlación de fallos → éxito** | Es la señal más valiosa de SSH: un ataque que *funcionó*. |
+| **Correlación de fallos → éxito** | Es la señal más valiosa en autenticación: un ataque que *funcionó*. |
+| Los detectores de autenticación **no mezclan fuentes** | 5 fallos en Windows seguidos de un login SSH correcto desde la misma IP no prueban un compromiso; hay un test que lo garantiza. |
 | **Todo el contenido del log se escapa en HTML** y el informe lleva una CSP | Los logs los controla el atacante (contienen payloads XSS por definición): un informe sin escapar sería vulnerable. Hay un test específico para esto. |
 | **Ventana deslizante con contador** para el password spraying | Calcula los usuarios distintos por ventana en O(n), en lugar de recalcular el conjunto en cada paso (O(n²)). |
 | Las blocklists **nunca incluyen IPs privadas** | Una herramienta de respuesta automática no debe convertirse en un vector de denegación de servicio contra tu propia infraestructura. |
@@ -167,7 +185,7 @@ Añadir una detección nueva consiste en escribir una función `(events, config)
 python -m unittest discover -s tests -v
 ```
 
-36 tests: parsers, cada detector, umbrales, falsos positivos, escape de HTML y un test end-to-end sobre el dataset de demo que comprueba que se detectan todos los ataques **y ningún usuario legítimo**.
+45 tests: parsers, cada detector, umbrales, falsos positivos, escape de HTML y un test end-to-end sobre el dataset de demo que comprueba que se detectan todos los ataques **y ningún usuario legítimo**.
 
 ## 🗺️ Próximos pasos
 
@@ -175,7 +193,8 @@ python -m unittest discover -s tests -v
 - [x] Generar reglas de bloqueo para iptables, nftables o fail2ban.
 - [x] Fichero de configuración con firmas propias.
 - [ ] Reglas en formato **Sigma**.
-- [ ] Más fuentes: Windows Event Log (4625/4624), firewalls y logs JSON.
+- [x] Eventos de seguridad de Windows (4624/4625) y Winlogbeat/ECS.
+- [ ] Más fuentes: firewalls (iptables/UFW) y logs de aplicaciones en JSON.
 - [ ] Geolocalización de IPs y listas de reputación.
 
 ## ⚖️ Uso responsable

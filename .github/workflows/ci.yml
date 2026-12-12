@@ -20,7 +20,7 @@ jobs:
       - name: Informe de demo
         run: |
           python -m logsentinel demo sample_logs
-          python -m logsentinel analyze sample_logs/*.log -f html -o report.html || true
+          python -m logsentinel analyze sample_logs/* -f html -o report.html || true
       - uses: actions/upload-artifact@v7
         if: matrix.python == '3.12'
         with:

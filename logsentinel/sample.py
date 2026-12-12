@@ -7,6 +7,7 @@ Legit users live in 198.51.100.0/24; attackers in the other two.
 
 from __future__ import annotations
 
+import json
 import random
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,6 +31,7 @@ class _Gen:
         self.rnd = random.Random(seed)
         self.web: list[tuple[datetime, str]] = []
         self.ssh: list[tuple[datetime, str]] = []
+        self.win: list[tuple[datetime, str]] = []
 
     # ---------------------------------------------------------- formatters
     def access(self, t, ip, method, path, status, ua, size=None):
@@ -43,6 +45,12 @@ class _Gen:
 
     def port(self):
         return self.rnd.randint(32768, 60999)
+
+    def winevent(self, t, event_id, user, ip, logon_type):
+        self.win.append((t, json.dumps({
+            "TimeCreated": t.isoformat(timespec="milliseconds"), "Id": event_id,
+            "TargetUserName": user, "IpAddress": ip, "LogonType": logon_type,
+        })))
 
     # ------------------------------------------------------------- traffic
     def normal_traffic(self):
@@ -138,6 +146,30 @@ class _Gen:
             self.access(t, ip, "GET", "/search?q=" + str(self.rnd.randint(0, 99999)),
                         self.rnd.choice([200, 200, 503]), "python-requests/2.32.3")
 
+    def windows_activity(self):
+        # Normal: employees on RDP and file shares, plus a typo.
+        for hour, user, ip, lt in [(8, "ana", "198.51.100.15", 10), (9, "luis", "198.51.100.20", 3),
+                                   (13, "ana", "198.51.100.15", 10), (16, "marta", "198.51.100.21", 3)]:
+            t = BASE + timedelta(hours=hour, minutes=self.rnd.randint(0, 59))
+            self.winevent(t, 4624, user, ip, lt)
+        t = BASE + timedelta(hours=10, minutes=5)
+        self.winevent(t, 4625, "marta", "198.51.100.21", 3)
+        self.winevent(t + timedelta(seconds=6), 4624, "marta", "198.51.100.21", 3)
+
+        # Attack 1: RDP brute force against the local administrator, which succeeds.
+        ip, t = "203.0.113.60", BASE + timedelta(hours=1, minutes=47)
+        for _ in range(40):
+            t += timedelta(seconds=self.rnd.uniform(1, 4))
+            self.winevent(t, 4625, "Administrador", ip, 10)
+        self.winevent(t + timedelta(seconds=3), 4624, "Administrador", ip, 10)
+
+        # Attack 2: SMB password spraying across many accounts.
+        ip, t = "192.0.2.90", BASE + timedelta(hours=21, minutes=10)
+        for user in ["admin", "backup", "scanner", "svc_sql", "contabilidad", "rrhh", "it",
+                     "invitado", "soporte", "dev"]:
+            t += timedelta(seconds=self.rnd.uniform(3, 8))
+            self.winevent(t, 4625, user, ip, 3)
+
     def build(self):
         self.normal_traffic()
         self.ssh_brute_force_success()
@@ -147,13 +179,17 @@ class _Gen:
         self.lfi_and_rce()
         self.xss_and_log4shell()
         self.http_flood()
-        return sorted(self.web), sorted(self.ssh)
+        self.windows_activity()
+        return sorted(self.web), sorted(self.ssh), sorted(self.win)
 
 
 def write_samples(outdir: Path, seed: int = 42) -> list[Path]:
     outdir.mkdir(parents=True, exist_ok=True)
-    web, ssh = _Gen(seed).build()
-    access, auth = outdir / "access.log", outdir / "auth.log"
-    access.write_text("\n".join(line for _, line in web) + "\n", encoding="utf-8")
-    auth.write_text("\n".join(line for _, line in ssh) + "\n", encoding="utf-8")
-    return [access, auth]
+    web, ssh, win = _Gen(seed).build()
+    files = {"access.log": web, "auth.log": ssh, "security.jsonl": win}
+    paths = []
+    for name, lines in files.items():
+        path = outdir / name
+        path.write_text("\n".join(line for _, line in lines) + "\n", encoding="utf-8")
+        paths.append(path)
+    return paths

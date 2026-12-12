@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "logsentinel"
-version = "1.1.0"
+version = "1.2.0"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Adrián Garrote" }]
-description = "Detección de intrusiones en logs de SSH y servidores web con mapeo a MITRE ATT&CK"
+description = "Detección de intrusiones en logs de SSH, Windows y servidores web con mapeo a MITRE ATT&CK"
 dependencies = []
 classifiers = [
   "Programming Language :: Python :: 3",

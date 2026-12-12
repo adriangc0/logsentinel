@@ -25,7 +25,7 @@ def _add_detection_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--year", type=int, help="año de los logs syslog sin año (por defecto, el actual)")
     g = p.add_argument_group("umbrales de detección (sobrescriben el fichero de configuración)")
     g.add_argument("--window", type=int, metavar="MIN", help="ventana de tiempo en minutos (5)")
-    g.add_argument("--brute-force", type=int, metavar="N", help="fallos SSH por ventana (10)")
+    g.add_argument("--brute-force", type=int, metavar="N", help="inicios de sesión fallidos por ventana (10)")
     g.add_argument("--spray-users", type=int, metavar="N", help="usuarios distintos por ventana (5)")
     g.add_argument("--not-found", type=int, metavar="N", help="respuestas 404 por ventana (30)")
     g.add_argument("--flood", type=int, metavar="N", help="peticiones por minuto (300)")
@@ -34,7 +34,7 @@ def _add_detection_options(p: argparse.ArgumentParser) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="logsentinel",
-        description="Detecta intrusiones en logs de SSH y de servidores web (Apache/Nginx).",
+        description="Detecta intrusiones en logs de SSH, eventos de seguridad de Windows y servidores web (Apache/Nginx).",
     )
     p.add_argument("--version", action="version", version=f"logsentinel {__version__}")
     sub = p.add_subparsers(dest="command", required=True)

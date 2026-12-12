@@ -125,61 +125,87 @@ def _evidence(events: list[Event], limit: int) -> list[str]:
     return [e.raw[:500] for e in events[:limit]]
 
 
-# --------------------------------------------------------------- SSH rules
+# ------------------------------------------------------ authentication rules
+# The same logic applies to SSH (auth.log) and Windows logons (4624/4625):
+# each source keeps its own rule ids and titles so alerts stay precise.
+
+AUTH_SOURCES = {
+    # source: (rule prefix, human label)
+    "ssh": ("ssh", "SSH"),
+    "windows": ("win", "Windows"),
+}
 
 
-def detect_ssh_brute_force(events: list[Event], cfg: Config) -> list[Alert]:
+def _logon_label(evs: list[Event]) -> str:
+    """For Windows: ' vía RDP, red (SMB)' from the logon types seen."""
+    from .parsers import LOGON_TYPES
+    types = sorted({e.logon_type for e in evs if e.logon_type is not None})
+    if not types:
+        return ""
+    return " vía " + ", ".join(LOGON_TYPES.get(t, f"tipo {t}") for t in types)
+
+
+def _auth_events(events: list[Event], source: str) -> list[Event]:
+    return [e for e in events if e.source == source]
+
+
+def detect_auth_brute_force(events: list[Event], cfg: Config) -> list[Alert]:
     alerts = []
-    groups = _group_by_ip(events, lambda e: e.source == "ssh" and e.kind == "failed")
-    for ip, evs in groups.items():
-        peak, s, e = _peak_window(evs, cfg.window)
-        if peak >= cfg.brute_force_threshold:
-            burst = evs[s:e + 1]
+    for source, (prefix, label) in AUTH_SOURCES.items():
+        groups = _group_by_ip(_auth_events(events, source), lambda e: e.kind == "failed")
+        for ip, evs in groups.items():
+            peak, s, e = _peak_window(evs, cfg.window)
+            if peak < cfg.brute_force_threshold:
+                continue
             users = sorted({ev.user for ev in evs if ev.user})
             alerts.append(Alert(
-                rule="ssh-brute-force",
-                title="Fuerza bruta SSH",
+                rule=f"{prefix}-brute-force",
+                title=f"Fuerza bruta {label}",
                 severity="high",
                 ip=ip,
                 technique=T_PASSWORD_GUESSING,
                 description=(f"{peak} intentos fallidos en {int(cfg.window.total_seconds() // 60)} min "
-                             f"({len(evs)} en total) contra {len(users)} usuario(s)."),
+                             f"({len(evs)} en total) contra {len(users)} usuario(s){_logon_label(evs)}."),
                 first_seen=evs[0].timestamp,
                 last_seen=evs[-1].timestamp,
                 count=len(evs),
-                evidence=_evidence(burst, cfg.max_evidence),
+                evidence=_evidence(evs[s:e + 1], cfg.max_evidence),
                 details={"peak_per_window": peak, "users": users[:20]},
             ))
     return alerts
 
 
-def detect_ssh_password_spraying(events: list[Event], cfg: Config) -> list[Alert]:
+def detect_auth_password_spraying(events: list[Event], cfg: Config) -> list[Alert]:
     alerts = []
-    groups = _group_by_ip(events, lambda e: e.source == "ssh" and e.kind in ("failed", "invalid_user"))
-    for ip, evs in groups.items():
-        window_users: Counter = Counter()
-        best: set[str] = set()
-        start = 0
-        for ev in evs:
-            if ev.user:
-                window_users[ev.user] += 1
-            while ev.timestamp - evs[start].timestamp > cfg.window:
-                old = evs[start].user
-                if old:
-                    window_users[old] -= 1
-                    if not window_users[old]:
-                        del window_users[old]
-                start += 1
-            if len(window_users) > len(best):
-                best = set(window_users)
-        if len(best) >= cfg.spraying_users_threshold:
+    for source, (prefix, label) in AUTH_SOURCES.items():
+        groups = _group_by_ip(_auth_events(events, source),
+                              lambda e: e.kind in ("failed", "invalid_user"))
+        for ip, evs in groups.items():
+            window_users: Counter = Counter()
+            best: set[str] = set()
+            start = 0
+            for ev in evs:
+                if ev.user:
+                    window_users[ev.user] += 1
+                while ev.timestamp - evs[start].timestamp > cfg.window:
+                    old = evs[start].user
+                    if old:
+                        window_users[old] -= 1
+                        if not window_users[old]:
+                            del window_users[old]
+                    start += 1
+                if len(window_users) > len(best):
+                    best = set(window_users)
+            if len(best) < cfg.spraying_users_threshold:
+                continue
             alerts.append(Alert(
-                rule="ssh-user-enumeration",
-                title="Enumeración de usuarios / password spraying SSH",
+                rule=f"{prefix}-user-enumeration",
+                title=f"Enumeración de usuarios / password spraying {label}",
                 severity="medium",
                 ip=ip,
                 technique=T_PASSWORD_SPRAYING,
-                description=f"Se han probado {len(best)} nombres de usuario distintos en una ventana corta.",
+                description=(f"Se han probado {len(best)} nombres de usuario distintos en una ventana "
+                             f"corta{_logon_label(evs)}."),
                 first_seen=evs[0].timestamp,
                 last_seen=evs[-1].timestamp,
                 count=len(evs),
@@ -189,30 +215,38 @@ def detect_ssh_password_spraying(events: list[Event], cfg: Config) -> list[Alert
     return alerts
 
 
-def detect_ssh_success_after_failures(events: list[Event], cfg: Config) -> list[Alert]:
-    """The most important SSH signal: a brute force that *worked*."""
+def detect_auth_success_after_failures(events: list[Event], cfg: Config) -> list[Alert]:
+    """The most important authentication signal: a brute force that *worked*."""
     alerts = []
-    failures: dict[str, list[Event]] = defaultdict(list)
-    for ev in sorted((e for e in events if e.source == "ssh"), key=lambda e: e.timestamp):
-        if ev.kind in ("failed", "invalid_user"):
-            failures[ev.ip].append(ev)
-        elif ev.kind == "accepted" and len(failures[ev.ip]) >= cfg.success_after_failures:
-            prior = failures.pop(ev.ip)
-            alerts.append(Alert(
-                rule="ssh-compromise",
-                title="Acceso SSH tras fuerza bruta (posible compromiso)",
-                severity="critical",
-                ip=ev.ip,
-                technique=T_VALID_ACCOUNTS,
-                description=(f"Login correcto como '{ev.user}' después de {len(prior)} fallos "
-                             f"desde la misma IP. Revisa la cuenta y la sesión de inmediato."),
-                first_seen=prior[0].timestamp,
-                last_seen=ev.timestamp,
-                count=len(prior) + 1,
-                evidence=_evidence(prior, cfg.max_evidence - 1) + [ev.raw[:500]],
-                details={"user": ev.user, "failures": len(prior)},
-            ))
+    for source, (prefix, label) in AUTH_SOURCES.items():
+        failures: dict[str, list[Event]] = defaultdict(list)
+        for ev in sorted(_auth_events(events, source), key=lambda e: e.timestamp):
+            if ev.kind in ("failed", "invalid_user"):
+                failures[ev.ip].append(ev)
+            elif ev.kind == "accepted" and len(failures[ev.ip]) >= cfg.success_after_failures:
+                prior = failures.pop(ev.ip)
+                alerts.append(Alert(
+                    rule=f"{prefix}-compromise",
+                    title=f"Acceso {label} tras fuerza bruta (posible compromiso)",
+                    severity="critical",
+                    ip=ev.ip,
+                    technique=T_VALID_ACCOUNTS,
+                    description=(f"Login correcto como '{ev.user}'{_logon_label([ev])} después de "
+                                 f"{len(prior)} fallos desde la misma IP. Revisa la cuenta y la sesión "
+                                 "de inmediato."),
+                    first_seen=prior[0].timestamp,
+                    last_seen=ev.timestamp,
+                    count=len(prior) + 1,
+                    evidence=_evidence(prior, cfg.max_evidence - 1) + [ev.raw[:500]],
+                    details={"user": ev.user, "failures": len(prior)},
+                ))
     return alerts
+
+
+# Backwards-compatible names (v1.0 API).
+detect_ssh_brute_force = detect_auth_brute_force
+detect_ssh_password_spraying = detect_auth_password_spraying
+detect_ssh_success_after_failures = detect_auth_success_after_failures
 
 
 # --------------------------------------------------------------- Web rules
@@ -345,9 +379,9 @@ def detect_request_flood(events: list[Event], cfg: Config) -> list[Alert]:
 
 
 DETECTORS: list[Callable[[list[Event], Config], list[Alert]]] = [
-    detect_ssh_success_after_failures,
-    detect_ssh_brute_force,
-    detect_ssh_password_spraying,
+    detect_auth_success_after_failures,
+    detect_auth_brute_force,
+    detect_auth_password_spraying,
     detect_web_signatures,
     detect_scanner_user_agents,
     detect_directory_bruteforce,

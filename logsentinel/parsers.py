@@ -1,4 +1,5 @@
-"""Log parsers: OpenSSH (syslog / auth.log) and Apache/Nginx access logs.
+"""Log parsers: OpenSSH (syslog / auth.log), Apache/Nginx access logs and
+Windows Security events (4624/4625) exported as JSON.
 
 Every supported line is normalised into an :class:`Event`, so detectors do
 not care where the data came from. The format is detected line by line, which
@@ -8,6 +9,8 @@ lets you mix several files in one run.
 from __future__ import annotations
 
 import gzip
+import ipaddress
+import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -21,7 +24,7 @@ from urllib.parse import unquote_plus
 @dataclass
 class Event:
     timestamp: datetime
-    source: str            # "ssh" | "web"
+    source: str            # "ssh" | "windows" | "web"
     kind: str              # ssh: failed | accepted | invalid_user | disconnect ; web: request
     ip: str
     raw: str
@@ -33,6 +36,7 @@ class Event:
     status: int | None = None
     size: int | None = None
     user_agent: str | None = None
+    logon_type: int | None = None   # Windows only: 3 = red (SMB), 10 = RDP...
 
     @property
     def decoded_path(self) -> str:
@@ -122,23 +126,109 @@ def parse_access_line(line: str) -> Event | None:
     )
 
 
+# ------------------------------------------------------------------ Windows
+
+WINDOWS_EVENT_KINDS = {4625: "failed", 4624: "accepted"}
+LOGON_TYPES = {2: "interactivo", 3: "red (SMB)", 7: "desbloqueo", 8: "red en claro",
+               10: "RDP", 11: "credenciales en caché"}
+
+
+def _windows_fields(obj: dict) -> dict | None:
+    """Normalise the two supported layouts to a flat dict.
+
+    * Flat export (see ``examples/export-windows-events.ps1``):
+      ``{"TimeCreated", "Id", "TargetUserName", "IpAddress", "LogonType"}``
+    * Winlogbeat / Elastic ECS:
+      ``{"@timestamp", "event": {"code"}, "winlog": {"event_data": {...}}}``
+    """
+    if "winlog" in obj:
+        data = obj.get("winlog", {}).get("event_data", {}) or {}
+        code = obj.get("event", {}).get("code") or obj.get("winlog", {}).get("event_id")
+        return {"time": obj.get("@timestamp"), "id": code, "user": data.get("TargetUserName"),
+                "ip": data.get("IpAddress"), "logon_type": data.get("LogonType")}
+    if "Id" in obj or "EventID" in obj:
+        return {"time": obj.get("TimeCreated"), "id": obj.get("Id", obj.get("EventID")),
+                "user": obj.get("TargetUserName"), "ip": obj.get("IpAddress"),
+                "logon_type": obj.get("LogonType")}
+    return None
+
+
+def parse_windows_event(obj: dict, raw: str) -> Event | None:
+    fields = _windows_fields(obj)
+    if not fields:
+        return None
+    try:
+        kind = WINDOWS_EVENT_KINDS.get(int(fields["id"]))
+        ts = datetime.fromisoformat(str(fields["time"]).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    ip = str(fields["ip"] or "").strip()
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        return None  # local logons ("-") carry no source address
+    if kind is None:
+        return None
+    try:
+        logon_type = int(fields["logon_type"]) if fields["logon_type"] not in (None, "") else None
+    except (TypeError, ValueError):
+        logon_type = None
+    return Event(
+        timestamp=ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc),
+        source="windows",
+        kind=kind,
+        ip=ip,
+        user=str(fields["user"] or ""),
+        logon_type=logon_type,
+        raw=raw,
+    )
+
+
+def parse_json_line(line: str) -> Event | None:
+    if not line.startswith("{"):
+        return None
+    try:
+        obj = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return parse_windows_event(obj, line) if isinstance(obj, dict) else None
+
+
 # -------------------------------------------------------------------- input
 
 
 def parse_lines(lines: Iterable[str], file: str = "<stdin>", year: int | None = None) -> Iterator[Event]:
     year = year or datetime.now(timezone.utc).year
     for lineno, line in enumerate(lines, start=1):
-        line = line.rstrip("\r\n")
+        line = line.rstrip("\r\n").lstrip("\ufeff")
         if not line:
             continue
-        event = parse_access_line(line) or parse_ssh_line(line, year)
+        event = parse_access_line(line) or parse_json_line(line) or parse_ssh_line(line, year)
         if event:
             event.file, event.line = file, lineno
             yield event
 
 
 def read_log(path: Path, year: int | None = None) -> Iterator[Event]:
-    """Parse a log file; ``.gz`` rotated logs are read transparently."""
+    """Parse a log file; ``.gz`` rotated logs are read transparently.
+
+    A file holding a single JSON array (``ConvertTo-Json`` output) is
+    expanded so each element is parsed as a Windows event.
+    """
     opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+    with opener(path, "rt", encoding="utf-8-sig", errors="replace") as fh:
+        head = fh.read(1)
+        fh.seek(0)
+        if head == "[":
+            try:
+                items = json.load(fh)
+            except json.JSONDecodeError:
+                return
+            for i, obj in enumerate(items, start=1):
+                if isinstance(obj, dict):
+                    ev = parse_windows_event(obj, json.dumps(obj, ensure_ascii=False))
+                    if ev:
+                        ev.file, ev.line = str(path), i
+                        yield ev
+            return
         yield from parse_lines(fh, str(path), year)

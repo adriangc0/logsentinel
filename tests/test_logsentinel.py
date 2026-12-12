@@ -155,16 +155,17 @@ class ReportTests(unittest.TestCase):
 class EndToEndTests(unittest.TestCase):
     def test_demo_dataset(self):
         with tempfile.TemporaryDirectory() as tmp:
-            access, auth = write_samples(Path(tmp))
+            files = write_samples(Path(tmp))
             report = Path(tmp) / "report.json"
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                code = main(["analyze", str(access), str(auth), "-f", "json", "-o", str(report)])
+                code = main(["analyze", *map(str, files), "-f", "json", "-o", str(report)])
             self.assertEqual(code, 1)
             data = json.loads(report.read_text(encoding="utf-8"))
             found = {a["rule"] for a in data["alerts"]}
             for rule in ["ssh-compromise", "ssh-brute-force", "ssh-user-enumeration", "web-sqli",
                          "web-path-traversal", "web-command-injection", "web-xss", "web-log4shell",
-                         "web-sensitive-files", "web-scanner-ua", "web-dir-bruteforce", "web-request-flood"]:
+                         "web-sensitive-files", "web-scanner-ua", "web-dir-bruteforce", "web-request-flood",
+                         "win-compromise", "win-brute-force", "win-user-enumeration"]:
                 self.assertIn(rule, found)
             # No legitimate user (198.51.100.0/24) should ever be flagged.
             self.assertFalse([a for a in data["alerts"] if a["ip"].startswith("198.51.100.")])

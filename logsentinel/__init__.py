@@ -1,3 +1,3 @@
-"""logsentinel — detección de intrusiones en logs de SSH y servidores web."""
+"""logsentinel — detección de intrusiones en logs de SSH, Windows y servidores web."""
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"

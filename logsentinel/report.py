@@ -27,6 +27,7 @@ def _summary(events: list[Event], alerts: list[Alert]) -> dict:
     return {
         "events": len(events),
         "ssh_events": sum(e.source == "ssh" for e in events),
+        "windows_events": sum(e.source == "windows" for e in events),
         "web_events": sum(e.source == "web" for e in events),
         "unique_ips": len({e.ip for e in events}),
         "alerts": len(alerts),
@@ -34,6 +35,14 @@ def _summary(events: list[Event], alerts: list[Alert]) -> dict:
         "start": min(times).isoformat() if times else None,
         "end": max(times).isoformat() if times else None,
     }
+
+
+def _breakdown(s: dict) -> str:
+    parts = [f"{s['ssh_events']} SSH"]
+    if s["windows_events"]:
+        parts.append(f"{s['windows_events']} Windows")
+    parts.append(f"{s['web_events']} web")
+    return ", ".join(parts)
 
 
 # ---------------------------------------------------------------- terminal
@@ -50,7 +59,7 @@ def render_text(events: list[Event], alerts: list[Alert], stream=None) -> str:
     s = _summary(events, alerts)
     out = [
         c("\033[1m", f"logsentinel — {s['events']} eventos analizados "
-                     f"({s['ssh_events']} SSH, {s['web_events']} web) de {s['unique_ips']} IPs"),
+                     f"({_breakdown(s)}) de {s['unique_ips']} IPs"),
         "",
     ]
     if not alerts:
@@ -225,7 +234,7 @@ def render_html(events: list[Event], alerts: list[Alert], title: str = "Informe 
 <body>
 <header>
   <h1>🛡️ {e(title)}</h1>
-  <div class="muted">Periodo: {e(period)} · {s['events']} eventos ({s['ssh_events']} SSH, {s['web_events']} web)
+  <div class="muted">Periodo: {e(period)} · {s['events']} eventos ({e(_breakdown(s))})
    · {s['unique_ips']} IPs únicas · generado por logsentinel {__version__}</div>
 </header>
 <main>
