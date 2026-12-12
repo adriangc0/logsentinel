@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "logsentinel"
+version = "1.0.0"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Adrián Garrote" }]
+description = "Detección de intrusiones en logs de SSH y servidores web con mapeo a MITRE ATT&CK"
+dependencies = []
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Security",
+  "Environment :: Console",
+]
+
+[project.scripts]
+logsentinel = "logsentinel.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["logsentinel*"]
+
+[project.urls]
+Homepage = "https://github.com/adriangc0/logsentinel"
+Issues = "https://github.com/adriangc0/logsentinel/issues"

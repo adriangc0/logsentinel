@@ -1,0 +1,130 @@
+# 🛡️ logsentinel
+
+**Detección de intrusiones en logs de SSH y de servidores web, con mapeo a MITRE ATT&CK e informes HTML interactivos.**
+
+`logsentinel` analiza logs de OpenSSH (`auth.log`) y de Apache/Nginx (`access.log`), detecta ataques mediante **análisis de comportamiento** (ventanas temporales por IP) y **firmas**, asocia cada alerta a una técnica de **MITRE ATT&CK** y prioriza las IPs por riesgo. Es el tipo de triaje que hace un analista de SOC, automatizado.
+
+![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![Dependencias](https://img.shields.io/badge/dependencias-0-brightgreen) ![Licencia](https://img.shields.io/badge/licencia-MIT-lightgrey)
+
+---
+
+## ✨ Qué detecta
+
+| Detección | Tipo | MITRE ATT&CK | Severidad |
+|---|---|---|---|
+| **Login SSH correcto tras fuerza bruta** (posible compromiso) | Correlación | T1078 Valid Accounts | 🔴 Critical |
+| Fuerza bruta SSH | Ventana temporal | T1110.001 Password Guessing | 🟠 High |
+| Enumeración de usuarios / password spraying | Ventana temporal | T1110.003 Password Spraying | 🟡 Medium |
+| Inyección SQL | Firma | T1190 Exploit Public-Facing App | 🟠 High → 🔴 si responde 2xx |
+| Cross-Site Scripting (XSS) | Firma | T1190 | 🟡 Medium → 🔴 si responde 2xx |
+| Path traversal / LFI | Firma | T1190 | 🟠 High → 🔴 si responde 2xx |
+| Inyección de comandos | Firma | T1059 Command and Scripting Interpreter | 🔴 Critical |
+| Log4Shell (`${jndi:…}`) | Firma | T1190 | 🔴 Critical |
+| Acceso a ficheros sensibles (`.env`, `.git/`…) | Firma | T1595.003 Wordlist Scanning | 🟡 Medium → 🟠 si responde 2xx |
+| Herramientas ofensivas (sqlmap, nikto, gobuster…) | User-Agent | T1595 Active Scanning | 🟡 Medium |
+| Fuerza bruta de directorios (ráfagas de 404) | Ventana temporal | T1595.003 | 🟡 Medium |
+| Flood HTTP | Ventana temporal | T1499 Endpoint DoS | 🟠 High |
+
+**Puntos fuertes:**
+- Si un ataque recibe una **respuesta 2xx, la severidad sube**: no es lo mismo un intento bloqueado que uno que pudo funcionar.
+- Las URLs se **decodifican dos veces**, así que `%252e%252e%252f` (`../` doblemente codificado) no evade la detección.
+- Admite logs rotados **`.gz`**, varios ficheros a la vez y syslog en formato clásico (`Dec 12 10:15:01`) y RFC 3339.
+- **Cero dependencias**: solo la biblioteca estándar de Python.
+
+## 🚀 Demo
+
+```bash
+python -m logsentinel demo sample_logs                 # genera 24 h de tráfico realista con ataques
+python -m logsentinel analyze sample_logs/*.log        # informe en la terminal
+python -m logsentinel analyze sample_logs/*.log -f html -o report.html   # dashboard HTML
+```
+
+El generador de demo produce unos 5000 eventos de tráfico legítimo más 8 escenarios de ataque. Todas las IPs pertenecen a los rangos de documentación del **RFC 5737**, así que ninguna apunta a un host real. Resultado: **se detectan los 8 ataques y ningún usuario legítimo genera una alerta**.
+
+<p align="center"><img src="docs/terminal.png" alt="Salida de logsentinel en la terminal" width="860"></p>
+
+### Informe HTML
+
+Un único fichero autocontenido (sin CDNs ni dependencias externas) con:
+- KPIs por severidad.
+- Gráfico de actividad por hora que separa el tráfico de las IPs hostiles.
+- Ranking de IPs por riesgo.
+- Tabla de técnicas ATT&CK con enlaces a la base de MITRE.
+- Alertas desplegables con las líneas de log como evidencia y filtro por severidad.
+
+<p align="center"><img src="docs/report.png" alt="Dashboard HTML de logsentinel" width="900"></p>
+
+## 📦 Instalación
+
+```bash
+git clone https://github.com/adriangc0/logsentinel.git
+cd logsentinel
+pip install .          # o sin instalar: python -m logsentinel
+```
+
+Con Docker:
+
+```bash
+docker build -t logsentinel .
+docker run --rm -v /var/log:/logs:ro logsentinel analyze auth.log nginx/access.log
+```
+
+## 🛠️ Uso
+
+```bash
+logsentinel analyze /var/log/auth.log /var/log/nginx/access.log*.gz
+logsentinel analyze access.log -f json -o alerts.json     # para integrarlo en un SIEM
+logsentinel analyze auth.log --brute-force 5 --window 10  # umbrales a medida
+logsentinel analyze auth.log --fail-on critical           # exit 1 solo si hay alertas critical
+```
+
+El código de salida (`0` sin alertas, `1` con alertas) permite usarlo en un **cron** que avise por correo o en un pipeline.
+
+## 🏗️ Arquitectura
+
+```
+logsentinel/
+├── parsers.py    # líneas de log → Event normalizado (SSH / web), autodetección por línea
+├── detectors.py  # detectores de comportamiento y de firmas → Alert + técnica ATT&CK
+├── report.py     # salida en terminal, JSON y dashboard HTML (SVG inline)
+├── sample.py     # generador de datasets de demo con ataques simulados
+└── cli.py        # interfaz argparse
+```
+
+**Flujo:** ficheros → parsers → `Event` normalizado → detectores independientes → `Alert` → puntuación de riesgo por IP → informe.
+
+Añadir una detección nueva consiste en escribir una función `(events, config) -> list[Alert]` y registrarla en `DETECTORS`.
+
+### Decisiones de diseño
+
+| Decisión | Motivo |
+|---|---|
+| **Ventana deslizante** (two pointers, O(n)) por IP | Detecta ráfagas reales en lugar de totales diarios: 15 fallos en 2 minutos es un ataque; 15 en un día, no. |
+| **Una alerta por IP y regla**, con la evidencia agregada | Evita la fatiga de alertas: 220 peticiones 404 generan una sola alerta, no 220. |
+| **Correlación de fallos → éxito** | Es la señal más valiosa de SSH: un ataque que *funcionó*. |
+| **Todo el contenido del log se escapa en HTML** y el informe lleva una CSP | Los logs los controla el atacante (contienen payloads XSS por definición): un informe sin escapar sería vulnerable. Hay un test específico para esto. |
+| Tests con **casos benignos** | Una regla SQLi ingenua marcaría `/blog/how-to-select-a-from-scratch-recipe`; hay un test que lo impide. |
+
+## 🧪 Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+21 tests: parsers, cada detector, umbrales, falsos positivos, escape de HTML y un test end-to-end sobre el dataset de demo que comprueba que se detectan todos los ataques **y ningún usuario legítimo**.
+
+## 🗺️ Próximos pasos
+
+- [ ] Modo `--follow` para monitorizar en tiempo real (estilo `tail -f`).
+- [ ] Reglas en formato **Sigma**.
+- [ ] Más fuentes: Windows Event Log (4625/4624), firewalls y logs JSON.
+- [ ] Geolocalización de IPs y listas de reputación.
+- [ ] Generar reglas de bloqueo para fail2ban o iptables.
+
+## ⚖️ Uso responsable
+
+Herramienta defensiva para analizar logs de **sistemas propios o autorizados**. Los datos de demo son sintéticos.
+
+## Licencia
+
+MIT

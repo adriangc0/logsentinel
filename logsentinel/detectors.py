@@ -1,0 +1,349 @@
+"""Detection logic. Each detector turns normalised events into alerts.
+
+Behavioural detectors (brute force, scanning, flooding) use a sliding time
+window per source IP. Signature detectors match known attack payloads in the
+requested URL. Every alert is mapped to a MITRE ATT&CK technique.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Callable, Iterable
+
+from .parsers import Event
+
+SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+
+
+@dataclass(frozen=True)
+class Technique:
+    id: str
+    name: str
+    tactic: str
+
+    @property
+    def url(self) -> str:
+        return "https://attack.mitre.org/techniques/" + self.id.replace(".", "/") + "/"
+
+
+T_PASSWORD_GUESSING = Technique("T1110.001", "Brute Force: Password Guessing", "Credential Access")
+T_PASSWORD_SPRAYING = Technique("T1110.003", "Brute Force: Password Spraying", "Credential Access")
+T_VALID_ACCOUNTS = Technique("T1078", "Valid Accounts", "Initial Access")
+T_EXPLOIT_PUBLIC_APP = Technique("T1190", "Exploit Public-Facing Application", "Initial Access")
+T_COMMAND_INTERPRETER = Technique("T1059", "Command and Scripting Interpreter", "Execution")
+T_ACTIVE_SCANNING = Technique("T1595", "Active Scanning", "Reconnaissance")
+T_WORDLIST_SCANNING = Technique("T1595.003", "Active Scanning: Wordlist Scanning", "Reconnaissance")
+T_ENDPOINT_DOS = Technique("T1499", "Endpoint Denial of Service", "Impact")
+
+
+@dataclass
+class Alert:
+    rule: str
+    title: str
+    severity: str
+    ip: str
+    technique: Technique
+    description: str
+    first_seen: datetime
+    last_seen: datetime
+    count: int
+    evidence: list[str] = field(default_factory=list)
+    details: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {
+            "rule": self.rule,
+            "title": self.title,
+            "severity": self.severity,
+            "ip": self.ip,
+            "mitre": {"id": self.technique.id, "name": self.technique.name,
+                      "tactic": self.technique.tactic, "url": self.technique.url},
+            "description": self.description,
+            "first_seen": self.first_seen.isoformat(),
+            "last_seen": self.last_seen.isoformat(),
+            "count": self.count,
+            "evidence": self.evidence,
+            "details": self.details,
+        }
+
+
+@dataclass
+class Config:
+    window: timedelta = timedelta(minutes=5)
+    brute_force_threshold: int = 10        # failed logins per IP within window
+    spraying_users_threshold: int = 5      # distinct usernames per IP within window
+    success_after_failures: int = 5        # failures before a successful login
+    not_found_threshold: int = 30          # 404s per IP within window
+    flood_threshold: int = 300             # requests per IP per minute
+    max_evidence: int = 5
+
+
+# ------------------------------------------------------------------ helpers
+
+
+def _group_by_ip(events: Iterable[Event], predicate: Callable[[Event], bool]) -> dict[str, list[Event]]:
+    groups: dict[str, list[Event]] = defaultdict(list)
+    for e in events:
+        if predicate(e):
+            groups[e.ip].append(e)
+    for evs in groups.values():
+        evs.sort(key=lambda e: e.timestamp)
+    return groups
+
+
+def _peak_window(events: list[Event], window: timedelta) -> tuple[int, int, int]:
+    """Largest number of events inside any ``window``: (count, start_idx, end_idx)."""
+    best = (0, 0, 0)
+    start = 0
+    for end, ev in enumerate(events):
+        while ev.timestamp - events[start].timestamp > window:
+            start += 1
+        if end - start + 1 > best[0]:
+            best = (end - start + 1, start, end)
+    return best
+
+
+def _evidence(events: list[Event], limit: int) -> list[str]:
+    return [e.raw[:500] for e in events[:limit]]
+
+
+# --------------------------------------------------------------- SSH rules
+
+
+def detect_ssh_brute_force(events: list[Event], cfg: Config) -> list[Alert]:
+    alerts = []
+    groups = _group_by_ip(events, lambda e: e.source == "ssh" and e.kind == "failed")
+    for ip, evs in groups.items():
+        peak, s, e = _peak_window(evs, cfg.window)
+        if peak >= cfg.brute_force_threshold:
+            burst = evs[s:e + 1]
+            users = sorted({ev.user for ev in evs if ev.user})
+            alerts.append(Alert(
+                rule="ssh-brute-force",
+                title="Fuerza bruta SSH",
+                severity="high",
+                ip=ip,
+                technique=T_PASSWORD_GUESSING,
+                description=(f"{peak} intentos fallidos en {int(cfg.window.total_seconds() // 60)} min "
+                             f"({len(evs)} en total) contra {len(users)} usuario(s)."),
+                first_seen=evs[0].timestamp,
+                last_seen=evs[-1].timestamp,
+                count=len(evs),
+                evidence=_evidence(burst, cfg.max_evidence),
+                details={"peak_per_window": peak, "users": users[:20]},
+            ))
+    return alerts
+
+
+def detect_ssh_password_spraying(events: list[Event], cfg: Config) -> list[Alert]:
+    alerts = []
+    groups = _group_by_ip(events, lambda e: e.source == "ssh" and e.kind in ("failed", "invalid_user"))
+    for ip, evs in groups.items():
+        users: set[str] = set()
+        start = 0
+        best: set[str] = set()
+        for end, ev in enumerate(evs):
+            while ev.timestamp - evs[start].timestamp > cfg.window:
+                start += 1
+            users = {x.user for x in evs[start:end + 1] if x.user}
+            if len(users) > len(best):
+                best = users
+        if len(best) >= cfg.spraying_users_threshold:
+            alerts.append(Alert(
+                rule="ssh-user-enumeration",
+                title="Enumeración de usuarios / password spraying SSH",
+                severity="medium",
+                ip=ip,
+                technique=T_PASSWORD_SPRAYING,
+                description=f"Se han probado {len(best)} nombres de usuario distintos en una ventana corta.",
+                first_seen=evs[0].timestamp,
+                last_seen=evs[-1].timestamp,
+                count=len(evs),
+                evidence=_evidence(evs, cfg.max_evidence),
+                details={"users": sorted(best)[:30]},
+            ))
+    return alerts
+
+
+def detect_ssh_success_after_failures(events: list[Event], cfg: Config) -> list[Alert]:
+    """The most important SSH signal: a brute force that *worked*."""
+    alerts = []
+    failures: dict[str, list[Event]] = defaultdict(list)
+    for ev in sorted((e for e in events if e.source == "ssh"), key=lambda e: e.timestamp):
+        if ev.kind in ("failed", "invalid_user"):
+            failures[ev.ip].append(ev)
+        elif ev.kind == "accepted" and len(failures[ev.ip]) >= cfg.success_after_failures:
+            prior = failures.pop(ev.ip)
+            alerts.append(Alert(
+                rule="ssh-compromise",
+                title="Acceso SSH tras fuerza bruta (posible compromiso)",
+                severity="critical",
+                ip=ev.ip,
+                technique=T_VALID_ACCOUNTS,
+                description=(f"Login correcto como '{ev.user}' después de {len(prior)} fallos "
+                             f"desde la misma IP. Revisa la cuenta y la sesión de inmediato."),
+                first_seen=prior[0].timestamp,
+                last_seen=ev.timestamp,
+                count=len(prior) + 1,
+                evidence=_evidence(prior, cfg.max_evidence - 1) + [ev.raw[:500]],
+                details={"user": ev.user, "failures": len(prior)},
+            ))
+    return alerts
+
+
+# --------------------------------------------------------------- Web rules
+
+
+@dataclass(frozen=True)
+class Signature:
+    id: str
+    title: str
+    severity: str
+    technique: Technique
+    pattern: re.Pattern[str]
+
+
+def _sig(id, title, severity, technique, pattern):
+    return Signature(id, title, severity, technique, re.compile(pattern, re.IGNORECASE))
+
+
+WEB_SIGNATURES: list[Signature] = [
+    _sig("web-sqli", "Inyección SQL", "high", T_EXPLOIT_PUBLIC_APP,
+         r"(?:\bunion\b[\s(/*]+(?:all\s+)?select\b|\bselect\s+[\w*,\s().'\"@`]{1,60}?\s+from\s|'\s*(?:or|and)\s*'?\d*'?\s*=\s*'?\d"
+         r"|\bor\s+1\s*=\s*1\b|\bsleep\s*\(\s*\d|\bbenchmark\s*\(|\bwaitfor\s+delay\b"
+         r"|information_schema|\bload_file\s*\(|;\s*drop\s+table|--\s*$|/\*.*\*/)"),
+    _sig("web-xss", "Cross-Site Scripting (XSS)", "medium", T_EXPLOIT_PUBLIC_APP,
+         r"(?:<\s*script|javascript:|\bon(?:error|load|mouseover|focus)\s*=|<\s*(?:img|svg|iframe)[^>]*\bsrc"
+         r"|document\.cookie|alert\s*\()"),
+    _sig("web-path-traversal", "Path traversal / LFI", "high", T_EXPLOIT_PUBLIC_APP,
+         r"(?:\.\./|\.\.\\|/etc/passwd|/etc/shadow|/proc/self/environ|c:\\windows\\win\.ini|php://filter|file://)"),
+    _sig("web-command-injection", "Inyección de comandos", "critical", T_COMMAND_INTERPRETER,
+         r"(?:[;|`]\s*(?:cat|ls|id|whoami|uname|wget|curl|nc|bash|sh|powershell)\b|\$\((?:[^)]*)\)"
+         r"|\bcmd\.exe\b|/bin/(?:ba)?sh\b)"),
+    _sig("web-log4shell", "Log4Shell / JNDI injection", "critical", T_EXPLOIT_PUBLIC_APP,
+         r"\$\{\s*jndi\s*:"),
+    _sig("web-sensitive-files", "Acceso a ficheros sensibles", "medium", T_WORDLIST_SCANNING,
+         r"(?:/\.env\b|/\.git/|/\.svn/|/\.htpasswd|/wp-config\.php|/config\.php\.bak|/\.aws/credentials"
+         r"|/id_rsa\b|/backup\.(?:sql|zip|tar)|/phpmyadmin|/server-status|/actuator/(?:env|heapdump))"),
+]
+
+SCANNER_USER_AGENTS = re.compile(
+    r"(sqlmap|nikto|nmap|masscan|zgrab|gobuster|dirbuster|dirb|wfuzz|ffuf|feroxbuster|wpscan"
+    r"|nuclei|acunetix|nessus|openvas|w3af|hydra|whatweb|zap)", re.IGNORECASE,
+)
+
+
+def detect_web_signatures(events: list[Event], cfg: Config) -> list[Alert]:
+    """One alert per (IP, signature); a 2xx response raises the severity."""
+    hits: dict[tuple[str, str], list[Event]] = defaultdict(list)
+    for ev in events:
+        if ev.source != "web":
+            continue
+        target = ev.decoded_path + " " + (ev.user_agent or "")
+        for sig in WEB_SIGNATURES:
+            if sig.pattern.search(target):
+                hits[(ev.ip, sig.id)].append(ev)
+
+    sigs = {s.id: s for s in WEB_SIGNATURES}
+    alerts = []
+    for (ip, sig_id), evs in hits.items():
+        sig = sigs[sig_id]
+        evs.sort(key=lambda e: e.timestamp)
+        successful = [e for e in evs if e.status and 200 <= e.status < 300]
+        severity = sig.severity
+        description = f"{len(evs)} petición(es) con patrones de {sig.title.lower()}."
+        if successful and sig.technique is T_WORDLIST_SCANNING:
+            severity = "high"
+            exposed = ", ".join(sorted({e.path or "" for e in successful})[:5])
+            description += f" Ficheros servidos con 2xx (posible exposición): {exposed}."
+        elif successful:
+            severity = "critical"
+            description += (f" Respuestas 2xx: {len(successful)}. El ataque pudo tener éxito; "
+                            "verifica la aplicación.")
+        alerts.append(Alert(
+            rule=sig_id, title=sig.title, severity=severity, ip=ip, technique=sig.technique,
+            description=description, first_seen=evs[0].timestamp, last_seen=evs[-1].timestamp,
+            count=len(evs), evidence=_evidence(successful + [e for e in evs if e not in successful],
+                                               cfg.max_evidence),
+            details={"successful_responses": len(successful)},
+        ))
+    return alerts
+
+
+def detect_scanner_user_agents(events: list[Event], cfg: Config) -> list[Alert]:
+    groups = _group_by_ip(events, lambda e: e.source == "web" and bool(
+        e.user_agent and SCANNER_USER_AGENTS.search(e.user_agent)))
+    alerts = []
+    for ip, evs in groups.items():
+        tools = sorted({SCANNER_USER_AGENTS.search(e.user_agent).group(1).lower() for e in evs})
+        alerts.append(Alert(
+            rule="web-scanner-ua", title="Herramienta de escaneo detectada", severity="medium", ip=ip,
+            technique=T_ACTIVE_SCANNING,
+            description=f"User-Agent de herramienta ofensiva: {', '.join(tools)} ({len(evs)} peticiones).",
+            first_seen=evs[0].timestamp, last_seen=evs[-1].timestamp, count=len(evs),
+            evidence=_evidence(evs, cfg.max_evidence), details={"tools": tools},
+        ))
+    return alerts
+
+
+def detect_directory_bruteforce(events: list[Event], cfg: Config) -> list[Alert]:
+    groups = _group_by_ip(events, lambda e: e.source == "web" and e.status == 404)
+    alerts = []
+    for ip, evs in groups.items():
+        peak, s, e = _peak_window(evs, cfg.window)
+        if peak >= cfg.not_found_threshold:
+            alerts.append(Alert(
+                rule="web-dir-bruteforce", title="Descubrimiento de rutas (fuerza bruta de directorios)",
+                severity="medium", ip=ip, technique=T_WORDLIST_SCANNING,
+                description=f"{peak} respuestas 404 en {int(cfg.window.total_seconds() // 60)} min "
+                            f"({len(evs)} en total).",
+                first_seen=evs[0].timestamp, last_seen=evs[-1].timestamp, count=len(evs),
+                evidence=_evidence(evs[s:e + 1], cfg.max_evidence), details={"peak_per_window": peak},
+            ))
+    return alerts
+
+
+def detect_request_flood(events: list[Event], cfg: Config) -> list[Alert]:
+    groups = _group_by_ip(events, lambda e: e.source == "web")
+    alerts = []
+    for ip, evs in groups.items():
+        peak, s, e = _peak_window(evs, timedelta(minutes=1))
+        if peak >= cfg.flood_threshold:
+            alerts.append(Alert(
+                rule="web-request-flood", title="Flood de peticiones HTTP", severity="high", ip=ip,
+                technique=T_ENDPOINT_DOS,
+                description=f"Pico de {peak} peticiones en 1 minuto desde una sola IP.",
+                first_seen=evs[s].timestamp, last_seen=evs[e].timestamp, count=len(evs),
+                evidence=_evidence(evs[s:e + 1], cfg.max_evidence), details={"peak_per_minute": peak},
+            ))
+    return alerts
+
+
+DETECTORS: list[Callable[[list[Event], Config], list[Alert]]] = [
+    detect_ssh_success_after_failures,
+    detect_ssh_brute_force,
+    detect_ssh_password_spraying,
+    detect_web_signatures,
+    detect_scanner_user_agents,
+    detect_directory_bruteforce,
+    detect_request_flood,
+]
+
+
+def run_all(events: list[Event], cfg: Config | None = None) -> list[Alert]:
+    cfg = cfg or Config()
+    alerts = [a for detector in DETECTORS for a in detector(events, cfg)]
+    alerts.sort(key=lambda a: (-SEVERITY_RANK[a.severity], a.first_seen))
+    return alerts
+
+
+def risk_score(alerts: list[Alert]) -> dict[str, int]:
+    """Aggregate risk per IP (0-100), useful to prioritise blocking."""
+    weights = {"critical": 40, "high": 20, "medium": 8, "low": 3}
+    scores: dict[str, int] = defaultdict(int)
+    for a in alerts:
+        scores[a.ip] += weights[a.severity]
+    return {ip: min(100, s) for ip, s in sorted(scores.items(), key=lambda kv: -kv[1])}
