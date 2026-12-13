@@ -231,7 +231,27 @@ def parse_lines(lines: Iterable[str], file: str = "<stdin>", year: int | None = 
         if event:
             event.file, event.line = file, lineno
             event.ip = normalize_ip(event.ip)
+            _neutralize(event)
             yield event
+
+
+# C0/C1 control characters (except tab) and DEL. Log fields are written by
+# the attacker: printed as-is, "\x1b]0;...\x07" would retitle the analyst's
+# terminal and "\x1b[2J" or "\r" could hide lines of the report.
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
+
+
+def _visible(text: str | None) -> str | None:
+    if not text or not _CONTROL_RE.search(text):
+        return text
+    return _CONTROL_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
+def _neutralize(event: Event) -> None:
+    for name in ("raw", "user", "path", "user_agent", "method"):
+        value = getattr(event, name, None)
+        if isinstance(value, str):
+            setattr(event, name, _visible(value))
 
 
 def normalize_ip(ip: str) -> str:

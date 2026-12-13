@@ -87,3 +87,28 @@ class IPHandlingTests(unittest.TestCase):
                "169.254.1.1", "224.0.0.1", "8.8.8.8", "fe80::1", "2001:db8::5"]
         alerts = [Alert("ssh-brute-force", "t", "critical", ip, T_PASSWORD_GUESSING, "d", None, None, 1) for ip in ips]
         self.assertEqual(set(select_ips(alerts, 0)), {"203.0.113.7", "8.8.8.8", "2001:db8::5"})
+
+
+class TerminalInjectionTests(unittest.TestCase):
+    ESC = "\x1b]0;pwned\x07\x1b[2J\r"
+
+    def test_control_characters_never_reach_the_output(self):
+        from logsentinel.report import render_text
+        from logsentinel.watch import format_alert_line
+        lines = [SSH.format(i) + f"Failed password for invalid user u{self.ESC}{i} from 203.0.113.7 port 22 ssh2"
+                 for i in range(12)]
+        lines.append(SSH.format(59) + f"Accepted password for root{self.ESC} from 203.0.113.7 port 22 ssh2")
+        events = list(parse_lines(lines))
+        alerts = run_all(events, Config())
+        self.assertIn("ssh-compromise", {a.rule for a in alerts})
+        outputs = [render_text(events, alerts)] + [format_alert_line(a) for a in alerts]
+        for out in outputs:
+            self.assertNotIn("\x1b]", out)
+            self.assertNotIn("\x07", out)
+            self.assertNotIn("\r", out)
+        self.assertIn("root\\x1b]0;pwned\\x07", alerts[0].description + str(alerts))
+
+    def test_escapes_decoded_from_web_paths_are_neutralised(self):
+        line = r'203.0.113.9 - - [01/Mar/2026:10:00:00 +0000] "GET /a\x1b[31mb HTTP/1.1" 404 0 "-" "curl"'
+        [e] = parse_lines([line])
+        self.assertEqual(e.path, "/a\\x1b[31mb")
