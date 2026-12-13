@@ -19,8 +19,11 @@ FORMATS = ("plain", "iptables", "nftables", "fail2ban", "csv")
 def select_ips(alerts: list[Alert], min_score: int = 40) -> dict[str, int]:
     """IPs whose aggregated risk is at least ``min_score``.
 
-    Private, loopback and reserved addresses are excluded so a bad log line
-    can never make you block your own gateway.
+    Only globally routable addresses are kept: private, loopback, link-local,
+    CGNAT (100.64.0.0/10), multicast and reserved ranges are excluded so a
+    bad log line can never make you block your own gateway or a whole ISP
+    NAT. The RFC 5737/3849 documentation ranges are kept for the demo.
+    The output is always a canonical address, safe to paste into a firewall.
     """
     selected = {}
     for ip, score in risk_score(alerts).items():
@@ -28,12 +31,10 @@ def select_ips(alerts: list[Alert], min_score: int = 40) -> dict[str, int]:
             addr = ipaddress.ip_address(ip)
         except ValueError:
             continue
-        if addr.is_private and not _is_documentation(addr):
-            continue
-        if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+        if not (addr.is_global or _is_documentation(addr)) or addr.is_multicast:
             continue
         if score >= min_score:
-            selected[ip] = score
+            selected[str(addr)] = max(score, selected.get(str(addr), 0))
     return selected
 
 

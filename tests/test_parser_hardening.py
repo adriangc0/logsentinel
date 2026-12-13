@@ -65,3 +65,25 @@ class AccessLogEscapingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IPHandlingTests(unittest.TestCase):
+    def test_ip_forms_are_normalised(self):
+        from logsentinel.parsers import normalize_ip
+        self.assertEqual(normalize_ip("2001:DB8::0001"), "2001:db8::1")
+        self.assertEqual(normalize_ip("::ffff:203.0.113.7"), "203.0.113.7")
+        self.assertEqual(normalize_ip("-"), "-")
+
+    def test_mixed_forms_count_as_one_attacker(self):
+        lines = [SSH.format(i) + f"Failed password for root from {ip} port 22 ssh2"
+                 for i, ip in enumerate(["203.0.113.7", "::ffff:203.0.113.7"] * 6)]
+        alerts = run_all(list(parse_lines(lines)), Config())
+        self.assertEqual({a.ip for a in alerts}, {"203.0.113.7"})
+
+    def test_blocklist_only_contains_public_addresses(self):
+        from logsentinel.blocklist import select_ips
+        from logsentinel.detectors import Alert, T_PASSWORD_GUESSING
+        ips = ["203.0.113.7", "100.64.1.1", "10.0.0.1", "240.0.0.1", "127.0.0.1",
+               "169.254.1.1", "224.0.0.1", "8.8.8.8", "fe80::1", "2001:db8::5"]
+        alerts = [Alert("ssh-brute-force", "t", "critical", ip, T_PASSWORD_GUESSING, "d", None, None, 1) for ip in ips]
+        self.assertEqual(set(select_ips(alerts, 0)), {"203.0.113.7", "8.8.8.8", "2001:db8::5"})

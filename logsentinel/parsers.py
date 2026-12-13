@@ -230,7 +230,24 @@ def parse_lines(lines: Iterable[str], file: str = "<stdin>", year: int | None = 
         event = parse_access_line(line) or parse_json_line(line) or parse_ssh_line(line, year)
         if event:
             event.file, event.line = file, lineno
+            event.ip = normalize_ip(event.ip)
             yield event
+
+
+def normalize_ip(ip: str) -> str:
+    """Canonical text form, so one address is always counted as one.
+
+    "2001:DB8::0001" and "2001:db8::1" are the same host, and so is the
+    IPv4-mapped "::ffff:203.0.113.7" (dual-stack servers log it) and
+    "203.0.113.7". Values that are not IPs are returned unchanged.
+    """
+    try:
+        addr = ipaddress.ip_address(ip.strip("[]"))
+    except ValueError:
+        return ip
+    if addr.version == 6 and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return str(addr)
 
 
 def read_log(path: Path, year: int | None = None) -> Iterator[Event]:
