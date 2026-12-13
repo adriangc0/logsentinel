@@ -307,15 +307,23 @@ def detect_web_signatures(events: list[Event], cfg: Config) -> list[Alert]:
     """One alert per (IP, signature); a 2xx response raises the severity."""
     signatures = WEB_SIGNATURES + list(cfg.extra_signatures)
     hits: dict[tuple[str, str], list[Event]] = defaultdict(list)
+    # The same URL and User-Agent repeat thousands of times in real logs:
+    # each distinct pair is matched once (bounded, so memory stays bounded).
+    memo: dict[tuple[str, str], tuple[str, ...]] = {}
     for ev in events:
         if ev.source != "web":
             continue
-        # Bounded input: regexes run on attacker-controlled text, and a few
-        # thousand huge requests must not be able to freeze the analysis.
-        target = ev.decoded_path[:MAX_SIGNATURE_INPUT] + " " + (ev.user_agent or "")[:MAX_SIGNATURE_INPUT]
-        for sig in signatures:
-            if sig.pattern.search(target):
-                hits[(ev.ip, sig.id)].append(ev)
+        key = (ev.path or "", ev.user_agent or "")
+        matched = memo.get(key)
+        if matched is None:
+            # Bounded input: regexes run on attacker-controlled text, and a few
+            # thousand huge requests must not be able to freeze the analysis.
+            target = ev.decoded_path[:MAX_SIGNATURE_INPUT] + " " + key[1][:MAX_SIGNATURE_INPUT]
+            matched = tuple(sig.id for sig in signatures if sig.pattern.search(target))
+            if len(memo) < 100_000:
+                memo[key] = matched
+        for sig_id in matched:
+            hits[(ev.ip, sig_id)].append(ev)
 
     sigs = {s.id: s for s in signatures}
     alerts = []
@@ -336,7 +344,9 @@ def detect_web_signatures(events: list[Event], cfg: Config) -> list[Alert]:
         alerts.append(Alert(
             rule=sig_id, title=sig.title, severity=severity, ip=ip, technique=sig.technique,
             description=description, first_seen=evs[0].timestamp, last_seen=evs[-1].timestamp,
-            count=len(evs), evidence=_evidence(successful + [e for e in evs if e not in successful],
+            # Successful responses first: they are the ones worth reading.
+            # (Partition by status, not "e not in successful", which is O(n²).)
+            count=len(evs), evidence=_evidence(successful + [e for e in evs if not (e.status and 200 <= e.status < 300)],
                                                cfg.max_evidence),
             details={"successful_responses": len(successful)},
         ))

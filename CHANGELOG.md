@@ -2,6 +2,21 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versionado [SemVer](https://semver.org/lang/es/).
 
+## [1.3.1] - 2026-12-13
+Robustez frente a entradas hostiles y rendimiento.
+
+### Seguridad
+- **ReDoS en las firmas web.** Las firmas de XSS, de comentarios SQL y de `$(...)` tenían coste cuadrático: una petición de 30 KB tardaba 1,2 s, y miles de ellas congelaban el análisis o el modo `watch` mientras transcurría el ataque real. Ahora los cuantificadores están acotados y cada campo se inspecciona hasta 16 KB, lo que protege también las firmas propias.
+- **Coste cuadrático con muchos ataques de una IP.** 8.000 peticiones SQLi con respuesta 2xx tardaban 42 s, y 50.000 cerca de media hora. Ahora tardan menos de un segundo.
+- Un evento JSON anidado miles de niveles, o un `winlog` que no es un objeto, abortaba todo el análisis.
+
+### Mejorado
+- **Análisis 2,4 veces más rápido** (360.000 líneas: de 34 s a 14 s), con exactamente las mismas alertas:
+  - Parser de fechas propio, con caché, en lugar de `strptime`.
+  - Caché de IPs normalizadas.
+  - Cada par URL/User-Agent distinto se compara con las firmas una sola vez.
+- Eventos de Windows exportados con `ConvertTo-Json` de PowerShell 5.1, que escribe las fechas como `/Date(ms)/`. Antes se descartaban sin avisar.
+
 ## [1.3.0] - 2026-12-13
 Segunda ronda de revisión del código.
 

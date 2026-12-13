@@ -37,3 +37,17 @@ class ReDoSTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AlgorithmicComplexityTests(unittest.TestCase):
+    def test_many_successful_attacks_from_one_ip_is_linear(self):
+        lines = [f'203.0.113.9 - - [01/Mar/2026:10:{i // 60 % 60:02d}:{i % 60:02d} +0000] '
+                 f'"GET /?id={i}%27%20or%20%271%27=%271 HTTP/1.1" {200 if i % 2 else 500} 10 "-" "x"'
+                 for i in range(8000)]
+        events = list(parse_lines(lines))
+        start = time.perf_counter()
+        alerts = run_all(events, Config())
+        self.assertLess(time.perf_counter() - start, 5)    # 42 s before the fix
+        [sqli] = [a for a in alerts if a.rule == "web-sqli"]
+        self.assertEqual(sqli.count, 8000)
+        self.assertEqual(sqli.severity, "critical")

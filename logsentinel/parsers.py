@@ -13,7 +13,8 @@ import ipaddress
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Iterator
 from urllib.parse import unquote_plus
@@ -69,6 +70,7 @@ _SSH_PATTERNS = [
 ]
 
 
+@lru_cache(maxsize=4096)
 def _parse_syslog_time(ts: str, year: int) -> datetime:
     if ts[0].isdigit():
         dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
@@ -118,12 +120,33 @@ def _unescape(value: str | None) -> str:
     return _UNESCAPE_RE.sub(sub, value) if value and "\\" in value else (value or "")
 
 
+_MONTHS = {m: i for i, m in enumerate(
+    ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), start=1)}
+_CLF_TIME_RE = re.compile(r"(\d{2})/([A-Z][a-z]{2})/(\d{4}):(\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})$")
+
+
+@lru_cache(maxsize=4096)
+def parse_clf_time(text: str) -> datetime:
+    """``10/Oct/2000:13:55:36 -0700`` -> aware datetime.
+
+    ``strptime`` was most of the parsing time; this is ~10x faster, and many
+    lines share the same second, so results are cached as well.
+    """
+    m = _CLF_TIME_RE.match(text)
+    if not m or m.group(2) not in _MONTHS:
+        raise ValueError(f"fecha no válida: {text!r}")
+    d, mon, y, hh, mm, ss, sign, oh, om = m.groups()
+    offset = timedelta(hours=int(oh), minutes=int(om))
+    tz = timezone(-offset if sign == "-" else offset) if offset else timezone.utc
+    return datetime(int(y), _MONTHS[mon], int(d), int(hh), int(mm), int(ss), tzinfo=tz)
+
+
 def parse_access_line(line: str) -> Event | None:
     m = _ACCESS_RE.match(line)
     if not m:
         return None
     try:
-        ts = datetime.strptime(m.group("ts"), "%d/%b/%Y:%H:%M:%S %z")
+        ts = parse_clf_time(m.group("ts"))
     except ValueError:
         return None
     request = _unescape(m.group("request"))
@@ -157,6 +180,25 @@ LOGON_TYPES = {2: "interactivo", 3: "red (SMB)", 7: "desbloqueo", 8: "red en cla
                10: "RDP", 11: "credenciales en caché"}
 
 
+def _dict(value) -> dict:
+    """Nested JSON objects may be anything in a hand-made or corrupted export."""
+    return value if isinstance(value, dict) else {}
+
+
+# PowerShell 5.1 ConvertTo-Json writes dates as "/Date(1772359200000)/",
+# optionally with an offset: "/Date(1772359200000+0100)/".
+_MS_DATE_RE = re.compile(r"/Date\((-?\d+)(?:[+-]\d{4})?\)/")
+
+
+def _event_time(value) -> datetime:
+    if isinstance(value, str):
+        m = _MS_DATE_RE.fullmatch(value.strip())
+        if m:
+            return datetime.fromtimestamp(int(m.group(1)) / 1000, tz=timezone.utc)
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    raise ValueError(f"fecha no válida: {value!r}")
+
+
 def _windows_fields(obj: dict) -> dict | None:
     """Normalise the two supported layouts to a flat dict.
 
@@ -166,8 +208,9 @@ def _windows_fields(obj: dict) -> dict | None:
       ``{"@timestamp", "event": {"code"}, "winlog": {"event_data": {...}}}``
     """
     if "winlog" in obj:
-        data = obj.get("winlog", {}).get("event_data", {}) or {}
-        code = obj.get("event", {}).get("code") or obj.get("winlog", {}).get("event_id")
+        winlog = _dict(obj.get("winlog"))
+        data = _dict(winlog.get("event_data"))
+        code = _dict(obj.get("event")).get("code") or winlog.get("event_id")
         return {"time": obj.get("@timestamp"), "id": code, "user": data.get("TargetUserName"),
                 "ip": data.get("IpAddress"), "logon_type": data.get("LogonType")}
     if "Id" in obj or "EventID" in obj:
@@ -183,7 +226,7 @@ def parse_windows_event(obj: dict, raw: str) -> Event | None:
         return None
     try:
         kind = WINDOWS_EVENT_KINDS.get(int(fields["id"]))
-        ts = datetime.fromisoformat(str(fields["time"]).replace("Z", "+00:00"))
+        ts = _event_time(fields["time"])
     except (TypeError, ValueError):
         return None
     ip = str(fields["ip"] or "").strip()
@@ -194,7 +237,8 @@ def parse_windows_event(obj: dict, raw: str) -> Event | None:
     if kind is None:
         return None
     try:
-        logon_type = int(fields["logon_type"]) if fields["logon_type"] not in (None, "") else None
+        lt = fields["logon_type"]
+        logon_type = None if lt in (None, "") or isinstance(lt, bool) else int(lt)
     except (TypeError, ValueError):
         logon_type = None
     return Event(
@@ -202,7 +246,7 @@ def parse_windows_event(obj: dict, raw: str) -> Event | None:
         source="windows",
         kind=kind,
         ip=ip,
-        user=str(fields["user"] or ""),
+        user=fields["user"] if isinstance(fields["user"], str) else "",
         logon_type=logon_type,
         raw=raw,
     )
@@ -213,7 +257,7 @@ def parse_json_line(line: str) -> Event | None:
         return None
     try:
         obj = json.loads(line)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):   # deeply nested input is hostile, not a log
         return None
     return parse_windows_event(obj, line) if isinstance(obj, dict) else None
 
@@ -248,12 +292,17 @@ def _visible(text: str | None) -> str | None:
 
 
 def _neutralize(event: Event) -> None:
+    # Fast path: no control character and no escape sequence in the raw line
+    # means none can be in the fields parsed (and unescaped) from it.
+    if "\\" not in event.raw and not _CONTROL_RE.search(event.raw):
+        return
     for name in ("raw", "user", "path", "user_agent", "method"):
         value = getattr(event, name, None)
         if isinstance(value, str):
             setattr(event, name, _visible(value))
 
 
+@lru_cache(maxsize=65536)
 def normalize_ip(ip: str) -> str:
     """Canonical text form, so one address is always counted as one.
 

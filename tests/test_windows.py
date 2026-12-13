@@ -91,3 +91,32 @@ class WindowsDetectionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WindowsRobustnessTests(unittest.TestCase):
+    BASE = {"TimeCreated": "2026-03-01T10:00:00Z", "Id": 4625, "IpAddress": "203.0.113.5",
+            "TargetUserName": "admin", "LogonType": 10}
+
+    def parse(self, obj):
+        import json
+        from logsentinel.parsers import parse_lines
+        return list(parse_lines([obj if isinstance(obj, str) else json.dumps(obj)]))
+
+    def test_malformed_events_never_crash(self):
+        bad = [{"@timestamp": "2026-03-01T10:00:00Z", "event": {"code": 4625}, "winlog": []},
+               {"@timestamp": "2026-03-01T10:00:00Z", "event": "4625", "winlog": {"event_data": "x"}},
+               {**self.BASE, "TargetUserName": {"x": 1}}, {**self.BASE, "TimeCreated": 17},
+               '{"a":' + "[" * 5000 + "]" * 5000 + "}"]
+        for obj in bad:
+            with self.subTest(obj=str(obj)[:40]):
+                self.parse(obj)   # must not raise
+
+    def test_powershell_51_date_format(self):
+        [e] = self.parse({**self.BASE, "TimeCreated": "/Date(1772359200000)/"})
+        self.assertEqual(e.timestamp.isoformat(), "2026-03-01T10:00:00+00:00")
+        [e] = self.parse({**self.BASE, "TimeCreated": "/Date(1772359200000+0100)/"})
+        self.assertEqual(e.timestamp.isoformat(), "2026-03-01T10:00:00+00:00")
+
+    def test_non_string_user_is_dropped(self):
+        [e] = self.parse({**self.BASE, "TargetUserName": {"x": 1}, "LogonType": True})
+        self.assertEqual((e.user, e.logon_type), ("", None))

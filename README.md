@@ -180,6 +180,7 @@ Añadir una detección nueva consiste en escribir una función `(events, config)
 | Las blocklists **solo incluyen IPs públicas** (ni privadas, ni CGNAT, ni reservadas) | Una herramienta de respuesta automática no debe convertirse en un vector de denegación de servicio contra tu propia infraestructura. |
 | **Los campos del log no son de fiar** | El usuario SSH lo elige el atacante: la IP se toma del final de la línea (no puede suplantarse) y los caracteres de control se neutralizan para que no manipulen el terminal del analista. Hay tests de cada caso. |
 | **Compromiso = fallos recientes + éxito** | Los fallos se reinician con cada login correcto y caducan (`compromise_window_minutes`): equivocarse de contraseña de vez en cuando no es una alerta crítica. |
+| **Coste lineal garantizado** frente a entradas hostiles | Los logs los escribe el atacante: las firmas tienen cuantificadores acotados y hay tests de ReDoS y de complejidad (8.000 ataques de una misma IP se analizan en menos de 1 s). |
 | `watch` **no bloquea la rotación de logs** | En Windows se abre el fichero con `FILE_SHARE_DELETE`; al rotar se leen primero las últimas líneas del fichero antiguo, como `tail -F`. |
 | Tests con **casos benignos** | Una regla SQLi ingenua marcaría `/blog/how-to-select-a-from-scratch-recipe`; hay un test que lo impide. |
 
@@ -189,7 +190,7 @@ Añadir una detección nueva consiste en escribir una función `(events, config)
 python -m unittest discover -s tests -v
 ```
 
-72 tests: parsers, cada detector, entradas manipuladas por un atacante, rotación de logs, umbrales, falsos positivos, escape de HTML y un test end-to-end sobre el dataset de demo que comprueba que se detectan todos los ataques **y ningún usuario legítimo**.
+79 tests: parsers, cada detector, entradas manipuladas por un atacante, rotación de logs, umbrales, falsos positivos, escape de HTML y un test end-to-end sobre el dataset de demo que comprueba que se detectan todos los ataques **y ningún usuario legítimo**.
 
 ## 🗺️ Próximos pasos
 
