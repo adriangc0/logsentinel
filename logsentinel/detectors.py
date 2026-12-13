@@ -276,14 +276,14 @@ WEB_SIGNATURES: list[Signature] = [
     _sig("web-sqli", "Inyección SQL", "high", T_EXPLOIT_PUBLIC_APP,
          r"(?:\bunion\b[\s(/*]+(?:all\s+)?select\b|\bselect\s+[\w*,\s().'\"@`]{1,60}?\s+from\s|['\"]\s*(?:or|and)\s*['\"]?\w*['\"]?\s*=\s*['\"]?\w"
          r"|\bor\s+1\s*=\s*1\b|\bsleep\s*\(\s*\d|\bbenchmark\s*\(|\bwaitfor\s+delay\b"
-         r"|information_schema|\bload_file\s*\(|;\s*drop\s+table|--\s*$|/\*.*\*/)"),
+         r"|information_schema|\bload_file\s*\(|;\s*drop\s+table|--\s*$|/\*.{0,256}?\*/)"),
     _sig("web-xss", "Cross-Site Scripting (XSS)", "medium", T_EXPLOIT_PUBLIC_APP,
-         r"(?:<\s*script|javascript:|\bon(?:error|load|mouseover|focus)\s*=|<\s*(?:img|svg|iframe)[^>]*\bsrc"
+         r"(?:<\s*script|javascript:|\bon(?:error|load|mouseover|focus)\s*=|<\s*(?:img|svg|iframe)\b[^>]{0,256}?\bsrc"
          r"|document\.cookie|alert\s*\()"),
     _sig("web-path-traversal", "Path traversal / LFI", "high", T_EXPLOIT_PUBLIC_APP,
          r"(?:\.\./|\.\.\\|/etc/passwd|/etc/shadow|/proc/self/environ|c:\\windows\\win\.ini|php://filter|file://)"),
     _sig("web-command-injection", "Inyección de comandos", "critical", T_COMMAND_INTERPRETER,
-         r"(?:[;|`]\s*(?:cat|ls|id|whoami|uname|wget|curl|nc|bash|sh|powershell)\b|\$\((?:[^)]*)\)"
+         r"(?:[;|`]\s*(?:cat|ls|id|whoami|uname|wget|curl|nc|bash|sh|powershell)\b|\$\([^)]{0,256}\)"
          r"|\bcmd\.exe\b|/bin/(?:ba)?sh\b)"),
     _sig("web-log4shell", "Log4Shell / JNDI injection", "critical", T_EXPLOIT_PUBLIC_APP,
          r"\$\{\s*jndi\s*:"),
@@ -298,6 +298,11 @@ SCANNER_USER_AGENTS = re.compile(
 )
 
 
+# Web servers reject request lines over ~8 KB, so nothing that was actually
+# served is lost by inspecting only the first 16 KB of each field.
+MAX_SIGNATURE_INPUT = 16 * 1024
+
+
 def detect_web_signatures(events: list[Event], cfg: Config) -> list[Alert]:
     """One alert per (IP, signature); a 2xx response raises the severity."""
     signatures = WEB_SIGNATURES + list(cfg.extra_signatures)
@@ -305,7 +310,9 @@ def detect_web_signatures(events: list[Event], cfg: Config) -> list[Alert]:
     for ev in events:
         if ev.source != "web":
             continue
-        target = ev.decoded_path + " " + (ev.user_agent or "")
+        # Bounded input: regexes run on attacker-controlled text, and a few
+        # thousand huge requests must not be able to freeze the analysis.
+        target = ev.decoded_path[:MAX_SIGNATURE_INPUT] + " " + (ev.user_agent or "")[:MAX_SIGNATURE_INPUT]
         for sig in signatures:
             if sig.pattern.search(target):
                 hits[(ev.ip, sig.id)].append(ev)
