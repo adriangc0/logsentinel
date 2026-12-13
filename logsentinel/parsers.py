@@ -53,14 +53,19 @@ _SYSLOG_PREFIX = (
     r"|(?:[A-Z][a-z]{2}\s+\d{1,2}\s\d{2}:\d{2}:\d{2}))"                # Dec 12 10:15:01
     r"\s+\S+\s+sshd(?:-session)?\[\d+\]:\s+"
 )
+# The username is chosen by the attacker and may itself contain
+# " from 1.2.3.4". sshd always writes the real address LAST, so the user is
+# matched greedily and the address must be followed only by the port and the
+# usual suffix: an injected address can never be taken for the real one.
+_SSH_TAIL = r" from (?P<ip>[\d.:a-fA-F]+)(?: port \d+)?(?: ssh2)?(?: \[preauth\])?\s*$"
 _SSH_PATTERNS = [
     ("failed", re.compile(
         _SYSLOG_PREFIX + r"Failed (?:password|publickey|keyboard-interactive/pam) for "
-        r"(?:invalid user )?(?P<user>\S*) from (?P<ip>[\d.:a-fA-F]+)")),
+        r"(?:invalid user )?(?P<user>.*?)" + _SSH_TAIL)),
     ("accepted", re.compile(
-        _SYSLOG_PREFIX + r"Accepted \S+ for (?P<user>\S+) from (?P<ip>[\d.:a-fA-F]+)")),
+        _SYSLOG_PREFIX + r"Accepted \S+ for (?P<user>.+?)" + _SSH_TAIL)),
     ("invalid_user", re.compile(
-        _SYSLOG_PREFIX + r"Invalid user (?P<user>\S*) from (?P<ip>[\d.:a-fA-F]+)")),
+        _SYSLOG_PREFIX + r"Invalid user (?P<user>.*?)" + _SSH_TAIL)),
 ]
 
 
@@ -94,11 +99,23 @@ def parse_ssh_line(line: str, year: int) -> Event | None:
 
 # Apache "combined" / Nginx default format:
 # 1.2.3.4 - user [10/Oct/2000:13:55:36 -0700] "GET /x HTTP/1.1" 200 2326 "ref" "UA"
+# Apache and Nginx escape '"' and '\\' inside quoted fields ("\\x22" in
+# Nginx, '\\"' in Apache). Quoted fields accept backslash escapes so that an
+# attacker cannot make a line unparseable (and invisible) with a quote.
+_Q = r'((?:[^"\\]|\\.)*)'
 _ACCESS_RE = re.compile(
     r'^(?P<ip>[\d.:a-fA-F]+) \S+ \S+ \[(?P<ts>[^\]]+)\] '
-    r'"(?P<request>[^"]*)" (?P<status>\d{3}) (?P<size>\d+|-)'
-    r'(?: "(?P<referer>[^"]*)" "(?P<ua>[^"]*)")?'
+    r'"(?P<request>' + _Q[1:-1] + r')" (?P<status>\d{3}) (?P<size>\d+|-)'
+    r'(?: "(?P<referer>' + _Q[1:-1] + r')" "(?P<ua>' + _Q[1:-1] + r')")?'
 )
+_UNESCAPE_RE = re.compile(r'\\(x[0-9a-fA-F]{2}|.)')
+
+
+def _unescape(value: str | None) -> str:
+    def sub(m: re.Match[str]) -> str:
+        e = m.group(1)
+        return chr(int(e[1:], 16)) if len(e) == 3 else e
+    return _UNESCAPE_RE.sub(sub, value) if value and "\\" in value else (value or "")
 
 
 def parse_access_line(line: str) -> Event | None:
@@ -109,8 +126,15 @@ def parse_access_line(line: str) -> Event | None:
         ts = datetime.strptime(m.group("ts"), "%d/%b/%Y:%H:%M:%S %z")
     except ValueError:
         return None
-    parts = m.group("request").split(" ")
-    method, path = (parts[0], parts[1]) if len(parts) >= 2 else (None, m.group("request"))
+    request = _unescape(m.group("request"))
+    # "METHOD path HTTP/x" - the path may contain raw spaces (malformed or
+    # malicious requests), so everything between method and protocol is the path.
+    method, _, rest = request.partition(" ")
+    if not rest:
+        method, path = None, request
+    else:
+        head, sep, proto = rest.rpartition(" ")
+        path = head if sep and proto.startswith("HTTP/") else rest
     size = m.group("size")
     return Event(
         timestamp=ts,
@@ -121,7 +145,7 @@ def parse_access_line(line: str) -> Event | None:
         path=path,
         status=int(m.group("status")),
         size=int(size) if size.isdigit() else 0,
-        user_agent=m.group("ua") or "",
+        user_agent=_unescape(m.group("ua")),
         raw=line,
     )
 

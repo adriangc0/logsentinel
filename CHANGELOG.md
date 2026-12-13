@@ -2,6 +2,17 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versionado [SemVer](https://semver.org/lang/es/).
 
+## [1.2.1] - 2026-12-13
+Versión de corrección de errores, fruto de una revisión del código centrada en entradas manipuladas por un atacante.
+
+### Seguridad
+- **Suplantación de IP en logs SSH.** El nombre de usuario lo elige el atacante. Con `x from 192.0.2.250` como usuario, la alerta (y la blocklist) se atribuía a una IP inocente. Ahora la IP se toma siempre del final de la línea, que es donde la escribe sshd.
+- **Evasión en logs web.** Apache escapa las comillas como `\"`. Una petición con comillas, típica de una SQLi, dejaba la línea sin parsear y el ataque desaparecía del análisis. Ahora se aceptan los escapes de Apache (`\"`) y de Nginx (`\x22`).
+- La firma de SQLi solo reconocía comillas simples. Ahora detecta también `" OR "1"="1`, y se ha comprobado que no da falsos positivos con URLs legítimas.
+
+### Corregido
+- Si el path de la petición contenía espacios sin codificar, se cortaba en el primero y la carga maliciosa no llegaba a los detectores.
+
 ## [1.2.0] - 2026-12-12
 ### Añadido
 - Soporte de eventos de seguridad de Windows 4624/4625, tanto en el export propio (JSON Lines o array) como en Winlogbeat/ECS.

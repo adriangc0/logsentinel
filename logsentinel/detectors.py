@@ -267,7 +267,7 @@ def _sig(id, title, severity, technique, pattern):
 
 WEB_SIGNATURES: list[Signature] = [
     _sig("web-sqli", "Inyección SQL", "high", T_EXPLOIT_PUBLIC_APP,
-         r"(?:\bunion\b[\s(/*]+(?:all\s+)?select\b|\bselect\s+[\w*,\s().'\"@`]{1,60}?\s+from\s|'\s*(?:or|and)\s*'?\d*'?\s*=\s*'?\d"
+         r"(?:\bunion\b[\s(/*]+(?:all\s+)?select\b|\bselect\s+[\w*,\s().'\"@`]{1,60}?\s+from\s|['\"]\s*(?:or|and)\s*['\"]?\w*['\"]?\s*=\s*['\"]?\w"
          r"|\bor\s+1\s*=\s*1\b|\bsleep\s*\(\s*\d|\bbenchmark\s*\(|\bwaitfor\s+delay\b"
          r"|information_schema|\bload_file\s*\(|;\s*drop\s+table|--\s*$|/\*.*\*/)"),
     _sig("web-xss", "Cross-Site Scripting (XSS)", "medium", T_EXPLOIT_PUBLIC_APP,
