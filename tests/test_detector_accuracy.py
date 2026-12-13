@@ -60,3 +60,23 @@ class ConfigValidationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DirectoryInputTests(unittest.TestCase):
+    def test_directory_is_expanded_to_its_logs(self):
+        import gzip
+        import tempfile
+        from pathlib import Path
+        from logsentinel.cli import _expand_logs
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for name in ("auth.log", "access.log", "report.html", ".hidden"):
+                (d / name).write_text("x\n", encoding="utf-8")
+            with gzip.open(d / "auth.log.1.gz", "wt") as fh:
+                fh.write("x\n")
+            (d / "sub").mkdir()
+            got = [p.name for p in _expand_logs([d])]
+            self.assertEqual(got, ["access.log", "auth.log", "auth.log.1.gz"])
+            self.assertIsNone(_expand_logs([d / "missing"]))
+            (d / "empty").mkdir()
+            self.assertIsNone(_expand_logs([d / "empty"]))

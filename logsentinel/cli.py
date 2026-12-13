@@ -91,12 +91,27 @@ def build_config(args: argparse.Namespace) -> Config:
     return dataclasses.replace(cfg, **changes) if changes else cfg
 
 
-def _check_files(paths: list[Path]) -> bool:
+_NOT_LOGS = {".html", ".htm", ".png", ".jpg", ".jpeg", ".svg", ".pdf", ".zip", ".toml", ".md"}
+
+
+def _expand_logs(paths: list[Path]) -> list[Path] | None:
+    """Files as given; a directory stands for the log files directly inside it
+    (rotated ``.gz`` included, reports and hidden files skipped)."""
+    files: list[Path] = []
     for path in paths:
-        if not path.is_file():
+        if path.is_file():
+            files.append(path)
+        elif path.is_dir():
+            found = sorted(f for f in path.iterdir() if f.is_file() and not f.name.startswith(".")
+                           and f.suffix.lower() not in _NOT_LOGS)
+            if not found:
+                print(f"error: {path} no contiene ficheros de log", file=sys.stderr)
+                return None
+            files.extend(found)
+        else:
             print(f"error: no existe {path}", file=sys.stderr)
-            return False
-    return True
+            return None
+    return files
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -116,7 +131,8 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, ValueError, OSError) as exc:
         print(f"error de configuración: {exc}", file=sys.stderr)
         return 2
-    if not _check_files(args.logs):
+    args.logs = _expand_logs(args.logs)
+    if args.logs is None:
         return 2
 
     if args.command == "watch":

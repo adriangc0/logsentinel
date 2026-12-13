@@ -2,6 +2,25 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versionado [SemVer](https://semver.org/lang/es/).
 
+## [1.3.0] - 2026-12-13
+Segunda ronda de revisión del código.
+
+### Seguridad
+- **Inyección de secuencias de terminal.** Un atacante podía meter caracteres de control (`\x1b]0;...`, `\x1b[2J`, `\r`) en el usuario SSH o en la URL para cambiar el título del terminal, borrar la pantalla u ocultar líneas del informe y del modo `watch`. Ahora se muestran como texto visible.
+- La blocklist solo incluye direcciones públicas. Antes podían colarse direcciones CGNAT (`100.64.0.0/10`) y rangos reservados.
+
+### Corregido
+- **Falso positivo crítico en "acceso tras fuerza bruta".** Los fallos no se reiniciaban con un login correcto ni caducaban: equivocarse dos veces al día acababa generando una alerta crítica. Ahora solo cuentan los fallos recientes desde el último acceso correcto (nueva opción `compromise_window_minutes`, 60 por defecto).
+- `watch` en Windows bloqueaba la rotación del log que vigilaba (WinError 32).
+- En una rotación, `watch` perdía las últimas líneas escritas en el fichero antiguo.
+- Un atacante que volvía tras un periodo de calma no generaba alerta nueva, y la memoria de alertas vistas crecía sin límite.
+- Una misma IP escrita de dos formas (`2001:DB8::1` / `2001:db8::1`, `::ffff:a.b.c.d`) contaba como dos atacantes.
+- Umbrales no numéricos, cero o negativos (en el TOML o la CLI) daban una traza o un análisis absurdo. Ahora se rechazan con un mensaje claro.
+
+### Añadido
+- `analyze` y `watch` aceptan carpetas: se analizan todos los logs que contienen, `.gz` rotados incluidos.
+- `watch` espera a ficheros que aún no existen.
+
 ## [1.2.1] - 2026-12-13
 Versión de corrección de errores, fruto de una revisión del código centrada en entradas manipuladas por un atacante.
 

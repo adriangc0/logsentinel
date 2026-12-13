@@ -39,8 +39,8 @@
 
 ```bash
 python -m logsentinel demo sample_logs                 # genera 24 h de tráfico realista con ataques
-python -m logsentinel analyze sample_logs/*           # informe en la terminal
-python -m logsentinel analyze sample_logs/* -f html -o report.html   # dashboard HTML
+python -m logsentinel analyze sample_logs             # informe en la terminal (acepta carpetas)
+python -m logsentinel analyze sample_logs -f html -o report.html     # dashboard HTML
 ```
 
 El generador de demo produce unos 5000 eventos de tráfico legítimo más 10 escenarios de ataque, dos de ellos en Windows: fuerza bruta RDP con éxito y password spraying por SMB. Todas las IPs pertenecen a los rangos de documentación del **RFC 5737**, así que ninguna apunta a un host real. Resultado: **se detectan los 10 ataques y ningún usuario legítimo genera una alerta**.
@@ -77,6 +77,7 @@ docker run --rm -v /var/log:/logs:ro logsentinel analyze auth.log nginx/access.l
 
 ```bash
 logsentinel analyze /var/log/auth.log /var/log/nginx/access.log*.gz
+logsentinel analyze /var/log/nginx/                     # una carpeta: todos sus logs, .gz incluidos
 logsentinel analyze access.log -f json -o alerts.json     # para integrarlo en un SIEM
 logsentinel analyze auth.log --brute-force 5 --window 10  # umbrales a medida
 logsentinel analyze auth.log --fail-on critical           # exit 1 solo si hay alertas critical
@@ -176,7 +177,10 @@ Añadir una detección nueva consiste en escribir una función `(events, config)
 | Los detectores de autenticación **no mezclan fuentes** | 5 fallos en Windows seguidos de un login SSH correcto desde la misma IP no prueban un compromiso; hay un test que lo garantiza. |
 | **Todo el contenido del log se escapa en HTML** y el informe lleva una CSP | Los logs los controla el atacante (contienen payloads XSS por definición): un informe sin escapar sería vulnerable. Hay un test específico para esto. |
 | **Ventana deslizante con contador** para el password spraying | Calcula los usuarios distintos por ventana en O(n), en lugar de recalcular el conjunto en cada paso (O(n²)). |
-| Las blocklists **nunca incluyen IPs privadas** | Una herramienta de respuesta automática no debe convertirse en un vector de denegación de servicio contra tu propia infraestructura. |
+| Las blocklists **solo incluyen IPs públicas** (ni privadas, ni CGNAT, ni reservadas) | Una herramienta de respuesta automática no debe convertirse en un vector de denegación de servicio contra tu propia infraestructura. |
+| **Los campos del log no son de fiar** | El usuario SSH lo elige el atacante: la IP se toma del final de la línea (no puede suplantarse) y los caracteres de control se neutralizan para que no manipulen el terminal del analista. Hay tests de cada caso. |
+| **Compromiso = fallos recientes + éxito** | Los fallos se reinician con cada login correcto y caducan (`compromise_window_minutes`): equivocarse de contraseña de vez en cuando no es una alerta crítica. |
+| `watch` **no bloquea la rotación de logs** | En Windows se abre el fichero con `FILE_SHARE_DELETE`; al rotar se leen primero las últimas líneas del fichero antiguo, como `tail -F`. |
 | Tests con **casos benignos** | Una regla SQLi ingenua marcaría `/blog/how-to-select-a-from-scratch-recipe`; hay un test que lo impide. |
 
 ## 🧪 Tests
@@ -185,7 +189,7 @@ Añadir una detección nueva consiste en escribir una función `(events, config)
 python -m unittest discover -s tests -v
 ```
 
-52 tests: parsers, cada detector, umbrales, falsos positivos, escape de HTML y un test end-to-end sobre el dataset de demo que comprueba que se detectan todos los ataques **y ningún usuario legítimo**.
+73 tests: parsers, cada detector, entradas manipuladas por un atacante, rotación de logs, umbrales, falsos positivos, escape de HTML y un test end-to-end sobre el dataset de demo que comprueba que se detectan todos los ataques **y ningún usuario legítimo**.
 
 ## 🗺️ Próximos pasos
 
