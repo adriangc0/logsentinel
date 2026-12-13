@@ -189,7 +189,7 @@ Añadir una detección nueva consiste en escribir una función `(events, config)
 python -m unittest discover -s tests -v
 ```
 
-73 tests: parsers, cada detector, entradas manipuladas por un atacante, rotación de logs, umbrales, falsos positivos, escape de HTML y un test end-to-end sobre el dataset de demo que comprueba que se detectan todos los ataques **y ningún usuario legítimo**.
+72 tests: parsers, cada detector, entradas manipuladas por un atacante, rotación de logs, umbrales, falsos positivos, escape de HTML y un test end-to-end sobre el dataset de demo que comprueba que se detectan todos los ataques **y ningún usuario legítimo**.
 
 ## 🗺️ Próximos pasos
 
