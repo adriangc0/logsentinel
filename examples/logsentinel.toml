@@ -7,6 +7,7 @@ window_minutes = 5          # ventana deslizante para los detectores de comporta
 brute_force = 10            # fallos SSH por IP dentro de la ventana
 spray_users = 5             # usuarios distintos probados por una IP dentro de la ventana
 success_after_failures = 5  # fallos previos para considerar un login como "compromiso"
+compromise_window_minutes = 60  # ...contados solo en este margen antes del login correcto
 not_found = 30              # respuestas 404 por IP dentro de la ventana
 flood = 300                 # peticiones por IP en un minuto
 max_evidence = 5            # líneas de log guardadas como evidencia por alerta

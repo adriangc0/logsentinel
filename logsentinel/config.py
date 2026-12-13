@@ -58,14 +58,25 @@ def _technique(value) -> Technique:
     raise ConfigError(f"técnica no válida: {value!r}")
 
 
+def _positive_int(key: str, value) -> int:
+    # bool is an int subclass in Python: "true" must not become threshold 1.
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ConfigError(f"{key} debe ser un entero mayor que 0 (es {value!r})")
+    return value
+
+
 def parse_config(data: dict) -> Config:
     kwargs: dict = {}
     thresholds = data.get("thresholds", {})
+    if not isinstance(thresholds, dict):
+        raise ConfigError("[thresholds] debe ser una tabla")
     for key, value in thresholds.items():
         if key == "window_minutes":
-            kwargs["window"] = timedelta(minutes=int(value))
+            kwargs["window"] = timedelta(minutes=_positive_int(key, value))
+        elif key == "compromise_window_minutes":
+            kwargs["compromise_window"] = timedelta(minutes=_positive_int(key, value))
         elif key in _THRESHOLDS:
-            kwargs[_THRESHOLDS[key]] = int(value)
+            kwargs[_THRESHOLDS[key]] = _positive_int(key, value)
         else:
             raise ConfigError(f"umbral desconocido: {key!r}")
 

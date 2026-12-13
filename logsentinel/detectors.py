@@ -77,6 +77,7 @@ class Config:
     brute_force_threshold: int = 10        # failed logins per IP within window
     spraying_users_threshold: int = 5      # distinct usernames per IP within window
     success_after_failures: int = 5        # failures before a successful login
+    compromise_window: timedelta = timedelta(hours=1)  # how far back those failures count
     not_found_threshold: int = 30          # 404s per IP within window
     flood_threshold: int = 300             # requests per IP per minute
     max_evidence: int = 5
@@ -219,12 +220,18 @@ def detect_auth_success_after_failures(events: list[Event], cfg: Config) -> list
     """The most important authentication signal: a brute force that *worked*."""
     alerts = []
     for source, (prefix, label) in AUTH_SOURCES.items():
+        # Failures since the last successful login of that IP, and only recent
+        # ones: a user who mistypes the password now and then and gets in is
+        # not a compromise, however many typos pile up over the weeks.
         failures: dict[str, list[Event]] = defaultdict(list)
         for ev in sorted(_auth_events(events, source), key=lambda e: e.timestamp):
             if ev.kind in ("failed", "invalid_user"):
                 failures[ev.ip].append(ev)
-            elif ev.kind == "accepted" and len(failures[ev.ip]) >= cfg.success_after_failures:
-                prior = failures.pop(ev.ip)
+                continue
+            if ev.kind != "accepted":
+                continue
+            prior = [f for f in failures.pop(ev.ip, []) if ev.timestamp - f.timestamp <= cfg.compromise_window]
+            if len(prior) >= cfg.success_after_failures:
                 alerts.append(Alert(
                     rule=f"{prefix}-compromise",
                     title=f"Acceso {label} tras fuerza bruta (posible compromiso)",

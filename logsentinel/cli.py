@@ -22,13 +22,23 @@ def _add_detection_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("-c", "--config", type=Path, help="fichero TOML con umbrales, allowlist y firmas propias")
     p.add_argument("--allow", action="append", default=[], metavar="IP/CIDR",
                    help="IP o red que nunca genera alertas (repetible)")
-    p.add_argument("--year", type=int, help="año de los logs syslog sin año (por defecto, el actual)")
+    p.add_argument("--year", type=_positive_int, help="año de los logs syslog sin año (por defecto, el actual)")
     g = p.add_argument_group("umbrales de detección (sobrescriben el fichero de configuración)")
-    g.add_argument("--window", type=int, metavar="MIN", help="ventana de tiempo en minutos (5)")
-    g.add_argument("--brute-force", type=int, metavar="N", help="inicios de sesión fallidos por ventana (10)")
-    g.add_argument("--spray-users", type=int, metavar="N", help="usuarios distintos por ventana (5)")
-    g.add_argument("--not-found", type=int, metavar="N", help="respuestas 404 por ventana (30)")
-    g.add_argument("--flood", type=int, metavar="N", help="peticiones por minuto (300)")
+    g.add_argument("--window", type=_positive_int, metavar="MIN", help="ventana de tiempo en minutos (5)")
+    g.add_argument("--brute-force", type=_positive_int, metavar="N", help="inicios de sesión fallidos por ventana (10)")
+    g.add_argument("--spray-users", type=_positive_int, metavar="N", help="usuarios distintos por ventana (5)")
+    g.add_argument("--not-found", type=_positive_int, metavar="N", help="respuestas 404 por ventana (30)")
+    g.add_argument("--flood", type=_positive_int, metavar="N", help="peticiones por minuto (300)")
+
+
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"no es un número: {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"debe ser mayor que 0: {value}")
+    return value
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -55,7 +65,7 @@ def _build_parser() -> argparse.ArgumentParser:
     w.add_argument("logs", nargs="+", type=Path)
     w.add_argument("--interval", type=float, default=2.0, help="segundos entre lecturas (2)")
     w.add_argument("--from-start", action="store_true", help="procesar también el contenido existente")
-    w.add_argument("--retention", type=int, default=60, metavar="MIN",
+    w.add_argument("--retention", type=_positive_int, default=60, metavar="MIN",
                    help="minutos de eventos que se mantienen en memoria (60)")
     _add_detection_options(w)
 
